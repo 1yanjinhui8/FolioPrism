@@ -71,6 +71,8 @@ FolioPrism 项目短板、不足与潜在风险评估报告.docx
 
 ## P6：审计报告里的 P0 硬耦合尚未修
 
+> **2026-11-30 更新**：第 1 条（`ensureLib` 硬门槛）已修复——Markdown 只强依赖 `marked`，HTML 不再强依赖 `hljs` / `DOMPurify`，DOCX 只强依赖 `mammoth`；缺失的可选库只会给出一次性提示并自动降级。回归测试见 `test/text_render_unit.test.js` 的「Markdown opens when hljs is missing」。
+
 这是四个问题里**唯一会被用户直接感知**的一条，建议优先处理。
 
 ### 大白话
@@ -95,7 +97,7 @@ FolioPrism 项目短板、不足与潜在风险评估报告.docx
 
 ### 建议改法（按收益/成本排序）
 
-1. **放宽 `ensureLib` 的硬门槛**（几行改动，收益最大）
+1. **放宽 `ensureLib` 的硬门槛**（已修复）
    - Markdown 只硬性要求 `marked`；HTML 不再硬性要求 `hljs` / `dompurify`；DOCX 只硬性要求 `mammoth`。
    - 让 `hljs` 缺失时走已有的 `enhanceCode()` 纯文本降级，`DOMPurify` 缺失时真正启用已有的 `basicSanitize()` 兜底（目前它是死代码）。
 2. **给 `extractXlsxImages(wb)` 包一层 `try/catch`**
@@ -136,7 +138,7 @@ if (!py || !fs.existsSync(samplePdf)) return;   // 静默跳过，不报告
 
 ## 附：第三方库耦合该先解决哪个
 
-结论：**先修 P6 的第 1 条——放宽 `ensureLib` 的硬门槛。**
+结论：**先修 P6 的第 1 条——放宽 `ensureLib` 的硬门槛。**（该条已于 2026-11-30 修复，下一优先项是 P6 第 2 条：给 `extractXlsxImages` 加兜底。）
 
 判断依据（优先级 = 用户影响面 × 触发概率 ÷ 修复成本）：
 

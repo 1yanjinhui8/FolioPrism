@@ -186,6 +186,23 @@
     }
   }
 
+  /**
+   * 可选增强库缺失时只提示一次，不阻断渲染：
+   * - highlight.js 缺失只影响代码高亮，enhanceCode() 会按纯文本渲染；
+   * - DOMPurify 缺失时 sanitizeHtml() 会退回 basicSanitize() 白名单消毒。
+   * 这两个库不该成为「打不开文档」的理由。
+   */
+  let optionalLibWarned = false;
+  function warnOptionalLibsOnce() {
+    if (optionalLibWarned) return;
+    const missing = [];
+    if (!lib.hljs && !grabLib('hljs')) missing.push('highlight.js');
+    if (!lib.dompurify && !grabLib('dompurify')) missing.push('DOMPurify');
+    if (!missing.length) return;
+    optionalLibWarned = true;
+    toast('本地增强库缺失（' + missing.join('、') + '），已自动降级显示；运行 npm run setup 可恢复', 'warn');
+  }
+
   /* ------------------------------------------------------------ HTML 消毒 */
 
   /**
@@ -301,6 +318,7 @@
   }
 
   function sanitizeHtml(html) {
+    if (!window.DOMPurify || typeof window.DOMPurify.sanitize !== 'function') warnOptionalLibsOnce();
     if (window.DOMPurify && typeof window.DOMPurify.sanitize === 'function') {
       try {
         return window.DOMPurify.sanitize(String(html || ''), PURIFY_CFG);
@@ -970,12 +988,11 @@
     let ok = true;
     try {
       if (kind === 'markdown') {
-        await ensureLib(['marked', 'hljs', 'dompurify']);
+        await ensureLib(['marked']);
         const info = await readLocalFileTextSmart(file);
         if (seq !== openSeq) return false;
         renderMarkdownFromData({ path: fileName, size: info.size, encoding: info.encoding, text: info.text }, '', true);
       } else if (kind === 'html') {
-        await ensureLib(['hljs', 'dompurify']);
         const info = await readLocalFileTextSmart(file);
         if (seq !== openSeq) return false;
         renderHtmlFromData({ path: fileName, size: info.size, encoding: info.encoding, text: info.text }, '', true);
@@ -984,7 +1001,7 @@
         if (seq !== openSeq) return false;
         renderTextFromData({ path: fileName, size: info.size, encoding: info.encoding, text: info.text }, fileName);
       } else if (kind === 'docx') {
-        await ensureLib(['mammoth', 'dompurify']);
+        await ensureLib(['mammoth']);
         const buf = await file.arrayBuffer();
         if (seq !== openSeq) return false;
         await renderDocxBuffer(buf, fileName, seq, true);
@@ -1045,6 +1062,7 @@
   /* ---------------------------------------------------------------- Markdown */
 
   function renderMarkdownFromData(data, filePath, isLocalPreview) {
+    warnOptionalLibsOnce();
     const parse = lib.marked ? (lib.marked.parse || lib.marked) : null;
     let html = null;
     if (parse) {
@@ -1075,7 +1093,7 @@
   }
 
   async function renderMarkdown(filePath, seq) {
-    await ensureLib(['marked', 'hljs', 'dompurify']);
+    await ensureLib(['marked']);
     if (seq !== openSeq) return;
     const data = await api('/api/read', { path: filePath });
     if (seq !== openSeq) return;
@@ -1089,6 +1107,7 @@
    * 这样也能用同一套双语对照。
    */
   function renderHtmlFromData(data, filePath, isLocalPreview) {
+    warnOptionalLibsOnce();
     const doc = new DOMParser().parseFromString(data.text, 'text/html');
 
     // 1) 去掉会执行代码或改变布局的标签
@@ -1165,7 +1184,6 @@
   }
 
   async function renderHtml(filePath, seq) {
-    await ensureLib(['hljs', 'dompurify']);
     if (seq !== openSeq) return;
     const data = await api('/api/read', { path: filePath });
     if (seq !== openSeq) return;
@@ -2671,6 +2689,7 @@
 
   async function renderDocxBuffer(buf, filePath, seq, isLocalPreview) {
     if (!lib.mammoth) throw new Error('mammoth 库未就绪');
+    warnOptionalLibsOnce();
     const out = await lib.mammoth.convertToHtml({ arrayBuffer: buf });
     if (seq !== openSeq) return;
 
@@ -2690,7 +2709,7 @@
   }
 
   async function renderDocx(filePath, seq) {
-    await ensureLib(['mammoth', 'dompurify']);
+    await ensureLib(['mammoth']);
     if (seq !== openSeq) return;
     if (!lib.mammoth) throw new Error('mammoth 库未就绪');
     const res = await fetch(rawUrl(filePath));

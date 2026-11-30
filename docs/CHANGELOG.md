@@ -2,6 +2,15 @@
 
 FolioPrism（棱阅）的版本改动记录。每个版本对应一个 GitHub Release。
 
+## 1.6.1（未发布）
+
+降低第三方库耦合导致的连带失效。
+
+- 放宽渲染库硬门槛：Markdown 只强依赖 `marked`，HTML 不再强依赖 `highlight.js` / `DOMPurify`，DOCX 只强依赖 `mammoth`。
+- `highlight.js` 缺失时代码块按纯文本渲染；`DOMPurify` 缺失时真正启用已有的 `basicSanitize()` 白名单兜底（此前被入口拦截，属死代码）。
+- 可选库缺失只在打开文档时提示一次，不再阻断 Markdown / HTML / DOCX 的打开，也不再连带禁用双语、朗读、查词与目录。
+- 新增回归测试：`test/text_render_unit.test.js` 覆盖「缺少 highlight.js 时 Markdown 仍可打开」。
+
 ## 未发布 · 仓库结构重构
 
 只调整目录与构建脚本，不改任何业务逻辑；对外 HTTP 接口、Electron IPC 接口、渲染行为、安装包内容均保持不变。
