@@ -575,6 +575,32 @@ test('renderTextFile gracefully renders when window.hljs is missing', async () =
   );
 });
 
+test('Markdown opens when hljs is missing (optional library no longer blocks rendering)', async () => {
+  const LF = String.fromCharCode(10);
+  const files = {
+    'D:/notes/no-hljs.md': { text: ['# 标题', '', '正文内容。'].join(LF) },
+  };
+  const { sandbox, content, toastBox } = createDomHarness({
+    withHljs: false,
+    files,
+    markedParse: (text) => {
+      const lines = String(text).split(LF);
+      return '<h1>' + lines[0].replace(/^# +/, '') + '</h1><p>' + lines.slice(2).join(' ') + '</p>';
+    },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  const ok = await sandbox.__reader.openFile('D:/notes/no-hljs.md');
+  assert.equal(ok, true, 'Markdown must open without highlight.js');
+  assert.equal(content.querySelectorAll('.err-card').length, 0, 'must not render an error card');
+  assert.equal(content.querySelectorAll('h1').length, 1, 'heading element must render');
+  assert.equal(content.querySelectorAll('p').length, 1, 'paragraph element must render');
+  assert.ok(
+    toastBox.childNodes.some((t) => t.className.includes('warn') && t.textContent.includes('highlight.js')),
+    'missing optional highlight.js should show a one-time non-blocking warning'
+  );
+});
+
 test('enhanceCode wraps Markdown fenced code block in-place preserving sibling order', async () => {
   const files = {
     'D:\\notes\\readme.md': { text: '# Title\n\nBefore\n\n```js\nconst a = 1;\n```\n\nAfter' },
