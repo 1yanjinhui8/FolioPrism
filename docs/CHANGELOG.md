@@ -55,12 +55,7 @@ PDF 流式阅读、译文朗读，以及把 PDF 文本抽取从 `pdf2zh` 解耦�
 - 纯 Node.js 环境下加载 `src/main` 不再隐式 `require('electron')`，避免并行测试触发 Electron 二进制下载 / 解压冲突。
 - `npm run verify` 增加对 `/shared/pdf_layout.js`、`/vendor/pdf.min.mjs`、`/vendor/pdf.worker.min.mjs` 的静态资源检查。
 
-### 文档
-
-- 新增 `docs/THIRD_PARTY_COUPLING_AUDIT_2026-11-29.md`：第三方库与外部引擎的耦合 / 连带失效审计，并据此推进了本次 PDF.js 解耦。
-
 ## 1.5.3
-
 
 PDF 阅读体验与翻译稳定性修复。
 
