@@ -43,7 +43,39 @@ const TARGETS = [
     dest: 'purify.min.js',
     sources: ['node_modules/dompurify/dist/purify.min.js'],
   },
+  {
+    dest: 'pdf.min.mjs',
+    sources: ['node_modules/pdfjs-dist/build/pdf.min.mjs'],
+  },
+  {
+    dest: 'pdf.worker.min.mjs',
+    sources: ['node_modules/pdfjs-dist/build/pdf.worker.min.mjs'],
+  },
 ];
+
+/** 目录类资源：源目录相对路径 -> vendor 下目标目录名 */
+const DIR_TARGETS = [
+  {
+    dest: 'pdfjs-cmaps',
+    sources: ['node_modules/pdfjs-dist/cmaps'],
+  },
+];
+
+function copyDirRecursive(srcDir, destDir) {
+  let count = 0;
+  fs.mkdirSync(destDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    const srcPath = path.join(srcDir, entry.name);
+    const destPath = path.join(destDir, entry.name);
+    if (entry.isDirectory()) {
+      count += copyDirRecursive(srcPath, destPath);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(srcPath, destPath);
+      count++;
+    }
+  }
+  return count;
+}
 
 function main() {
   fs.mkdirSync(VENDOR_DIR, { recursive: true });
@@ -71,6 +103,26 @@ function main() {
     console.log('OK  ' + picked.rel + '  ->  ' + path.relative(__dir, dest) + '  ' + bytes);
   }
 
+  for (const d of DIR_TARGETS) {
+    let picked = null;
+    for (const rel of d.sources) {
+      const src = path.join(__dir, rel);
+      if (fs.existsSync(src) && fs.statSync(src).isDirectory()) {
+        picked = { rel, src };
+        break;
+      }
+    }
+
+    if (!picked) {
+      missing.push(d.dest + '/  (候选: ' + d.sources.join(' | ') + ')');
+      continue;
+    }
+
+    const dest = path.join(VENDOR_DIR, d.dest);
+    const count = copyDirRecursive(picked.src, dest);
+    console.log('OK  ' + picked.rel + '  ->  ' + path.relative(__dir, dest) + '  (' + count + ' files)');
+  }
+
   if (missing.length) {
     console.error('\n以下 vendor 文件缺失（请先运行 npm install）：');
     for (const m of missing) console.error('  MISSING  ' + m);
@@ -78,7 +130,7 @@ function main() {
     return;
   }
 
-  console.log('\n全部 ' + TARGETS.length + ' 个 vendor 文件已就绪: ' + path.relative(__dir, VENDOR_DIR));
+  console.log('\n全部 ' + TARGETS.length + ' 个 vendor 文件及 ' + DIR_TARGETS.length + ' 个资源目录已就绪: ' + path.relative(__dir, VENDOR_DIR));
 }
 
 main();

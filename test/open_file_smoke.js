@@ -424,6 +424,41 @@ async function run() {
     assert.ok(webLocalRes.crumb.includes('web_local_preview.txt'));
     console.log('PASS [' + (PACKAGED ? 'packaged' : 'source') + '] Web File API local preview');
 
+    // 本地 PDF.js 流式阅读验证（无需安装 pdf2zh，验证 worker 加载与零 CSP/控制台报错）
+    const samplePdf = path.join(ROOT_DIR, '02-The-Unreasonable-Effectiveness-of-Data.pdf');
+    if (fs.existsSync(samplePdf)) {
+      const openOk = await cdp.eval(`window.__reader.openFile(${JSON.stringify(samplePdf)})`);
+      assert.equal(openOk, true, 'Sample PDF openFile must return true');
+      await cdp.eval(`document.querySelector('#pdf-flow-toggle').click()`);
+      let flowState = null;
+      for (let i = 0; i < 80; i++) {
+        flowState = await cdp.eval(`
+          (() => {
+            const pages = document.querySelectorAll('#pdf-flow .pdf-flow-page');
+            const root = document.querySelector('#pdf-flow');
+            return {
+              pageCount: pages.length,
+              hidden: root ? root.hidden : true,
+              text: root ? (root.textContent || '') : '',
+            };
+          })()
+        `);
+        if (flowState && !flowState.hidden && flowState.pageCount === 5) break;
+        await sleep(120);
+      }
+      assert.ok(flowState && !flowState.hidden, 'PDF flow reader must be visible');
+      assert.equal(flowState.pageCount, 5, 'Sample PDF flow reader must render 5 pages');
+      assert.ok(
+        flowState.text.includes('The Unreasonable Effectiveness of Data'),
+        'Sample PDF flow reader must contain paper title'
+      );
+      assert.ok(
+        flowState.text.includes('Eugene Wigner'),
+        'Sample PDF flow reader must reconstruct drop-cap Eugene Wigner'
+      );
+      console.log('PASS [' + (PACKAGED ? 'packaged' : 'source') + '] PDF flow reader via local pdf.js');
+    }
+
     assert.equal(pageExceptions.length, 0, 'no uncaught page exceptions: ' + pageExceptions.join('; '));
     assert.equal(consoleErrors.length, 0, 'no console errors: ' + consoleErrors.join('; '));
   } finally {

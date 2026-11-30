@@ -55,6 +55,7 @@ const CSP =
   "default-src 'self'; " +
   // 只为本地 src/renderer/vendor 里的库放行，不再允许 CDN 脚本
   "script-src 'self'; " +
+  "worker-src 'self'; " +
   // 进度条宽度、取词浮层定位、字号变量都用 element.style 动态设置，
   // 去掉 unsafe-inline 会让这些交互全部失效；文档侧的 style 属性已在
   // Markdown/DOCX/HTML/XLSX 四条渲染路径里统一剥离。
@@ -160,6 +161,8 @@ const MIME = {
   csv: 'text/csv; charset=utf-8',
   tsv: 'text/tab-separated-values; charset=utf-8',
   zip: 'application/zip',
+  wasm: 'application/wasm',
+  bcmap: 'application/octet-stream',
 };
 
 function contentTypeFor(p) {
@@ -1198,6 +1201,41 @@ async function handleRequest(req, res) {
         /* ignore */
       }
       return sendJson(res, 200, { path: p, pages: pages, lang: lang, mtime: mtime });
+    } catch (e) {
+      const status = e && e.code === 'engine-missing' ? 409 : 500;
+      return sendJson(res, status, {
+        error: (e && e.message) || String(e),
+        code: (e && e.code) || '',
+      });
+    }
+  }
+
+  /* --- PDF 结构化分页抽取（流式阅读逐页/逐段翻译用） --- */
+  if (pathname === '/api/pdf-pages') {
+    const p = parsed.searchParams.get('path');
+    if (!p) return sendJson(res, 400, { error: 'missing path' });
+    try {
+      const pages = await translator.extractPdfPages(p);
+      let lang = '';
+      try {
+        const sample = pages
+          .slice(0, 2)
+          .map((pg) => (pg.blocks || []).map((b) => b.text).join(' '))
+          .join(' ')
+          .slice(0, 4000);
+        const d = await translator.detectLanguage(sample, { localOnly: true });
+        lang = d.lang || '';
+      } catch (_) {
+        /* 检测失败不影响流式阅读 */
+      }
+      let mtime = 0;
+      try {
+        const st = await fs.promises.stat(p);
+        mtime = Math.round(st.mtimeMs);
+      } catch (_) {
+        /* ignore */
+      }
+      return sendJson(res, 200, { path: p, pageCount: pages.length, pages: pages, lang: lang, mtime: mtime });
     } catch (e) {
       const status = e && e.code === 'engine-missing' ? 409 : 500;
       return sendJson(res, status, {

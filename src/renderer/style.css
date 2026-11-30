@@ -816,7 +816,201 @@ body.trans-zh .trans-host.has-trans > .trans-src-text { display: none; }
 /* hidden 属性要压过上面的 display 规则 */
 #content .pdf-modes[hidden],
 #content .pdf-progress[hidden],
-#content .pdf-log[hidden] { display: none !important; }
+#content .pdf-log[hidden],
+#content .pdf-flow[hidden] { display: none !important; }
+
+/* PDF 流式阅读（逐页翻译 / 逐段翻译 / 逐段朗读） */
+#content .pdf-flow {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg-page);
+}
+#content .pdf-flow-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-soft);
+  background: var(--bg-panel);
+}
+#content .pdf-flow-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+#content .pdf-flow-page-select {
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--text);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 3px 8px;
+  outline: none;
+}
+#content .pdf-flow-seg {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  overflow: hidden;
+}
+#content .pdf-flow-seg button {
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  background: var(--bg-subtle);
+  color: var(--text-soft);
+  border: 0;
+  padding: 4px 9px;
+}
+#content .pdf-flow-seg button + button {
+  border-left: 1px solid var(--border);
+}
+#content .pdf-flow-seg button.active {
+  background: var(--accent);
+  color: #fff;
+}
+#content .pdf-flow-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 18px 24px 90px;
+}
+#content .pdf-flow-inner {
+  max-width: 820px;
+  margin: 0 auto;
+  font-size: calc(16px * var(--pdf-flow-scale, 1));
+  line-height: 1.78;
+}
+#content .pdf-flow-loading {
+  text-align: center;
+  padding: 48px 16px;
+  color: var(--text-faint);
+  font-size: 14px;
+}
+#content .pdf-flow-page {
+  margin-bottom: 24px;
+  padding: 16px 20px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+}
+#content .pdf-flow-page-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-bottom: 10px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--border-soft);
+}
+#content .pdf-flow-page-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+#content .pdf-page-status {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-faint);
+}
+#content .pdf-flow-page-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+#content .pdf-flow-block {
+  margin: 0 0 14px;
+}
+#content .pdf-flow-block:last-child {
+  margin-bottom: 0;
+}
+#content .pdf-flow-src {
+  margin: 0;
+  color: var(--text);
+}
+#content h3.pdf-flow-src {
+  font-size: 1.18em;
+  font-weight: 700;
+  line-height: 1.45;
+  margin-top: 4px;
+}
+#content .pdf-flow-src.tts-current {
+  background: var(--accent-soft);
+  border-radius: 6px;
+  box-shadow: 0 0 0 2px var(--accent-soft);
+  padding: 2px 6px;
+  margin-left: -6px;
+}
+#content .pdf-block-trans-btn {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--text-faint);
+  font-size: 11px;
+  line-height: 1.4;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity .15s, color .15s, border-color .15s;
+  vertical-align: middle;
+  user-select: none;
+}
+#content .pdf-block-trans-btn.translated {
+  opacity: .55;
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+}
+#content .pdf-block-trans-btn:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+#content .pdf-flow-src:hover > .tts-block-btn,
+#content .pdf-flow-src:hover > .pdf-block-trans-btn,
+#content .pdf-flow-zh:hover > .tts-block-btn,
+#content .pdf-block-trans-btn:focus-visible {
+  opacity: 1;
+}
+#content .pdf-flow-zh {
+  margin: .38em 0 .1em;
+}
+#content .pdf-flow-zh.tts-current {
+  background: var(--accent-soft);
+  border-left-color: var(--accent);
+}
+#content .pdf-flow.flow-mode-src .pdf-flow-zh,
+#content .pdf-flow.flow-mode-src .bi-zh {
+  display: none;
+}
+#content .pdf-flow-block.pdf-flow-sent-mode > .pdf-flow-src {
+  display: none;
+}
+#content .pdf-flow.flow-mode-zh .pdf-flow-block.has-trans:not(.pdf-flow-sent-mode) > .pdf-flow-src {
+  display: none;
+}
+#content .pdf-flow.flow-mode-zh .pdf-flow-block .bi-en.has-trans {
+  display: none;
+}
+#pdf-flow-toggle.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
 
 /* 逐句对照：一行英文，一行中文 */
 .bi-lines { display: block; }
@@ -947,6 +1141,11 @@ body.trans-zh .bi-en.has-trans { display: none; }
   transition: background .15s, box-shadow .15s;
 }
 .bi-en.tts-current { padding: 2px 6px; margin-left: -6px; }
+.bi-zh.tts-current,
+.trans-block.tts-current {
+  background: var(--accent-soft);
+  border-left-color: var(--accent);
+}
 
 /* 段落末尾的朗读按钮：悬停才出现，不占正文语义 */
 .tts-block-btn {
@@ -971,7 +1170,11 @@ body.trans-zh .bi-en.has-trans { display: none; }
 #content h4:hover > .tts-block-btn,
 #content li:hover > .tts-block-btn,
 #content figcaption:hover > .tts-block-btn,
-.bi-en:hover > .tts-block-btn { opacity: 1; }
+.trans-src-text:hover > .tts-block-btn,
+.bi-en:hover > .tts-block-btn,
+.bi-zh:hover > .tts-block-btn,
+.trans-block:hover > .tts-block-btn,
+.tts-block-btn:focus-visible { opacity: 1; }
 
 #wt-speak {
   margin-left: auto;
