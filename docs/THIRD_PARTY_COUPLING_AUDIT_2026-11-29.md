@@ -219,7 +219,7 @@ flowchart LR
 
 ### P0（低成本高收益，优先修复连带阻断）
 
-1. **解除 `ensureLib()` 对可选与已兜底库的硬绑定**（[src/renderer/app.js](file:///d:/GitHub/FolioPrism/src/renderer/app.js)）：
+1. **解除 `ensureLib()` 对可选与已兜底库的硬绑定**（**已完成，见 7.4**）（[src/renderer/app.js](file:///d:/GitHub/FolioPrism/src/renderer/app.js)）：
    - `renderMarkdown` / `openWebLocalFile(markdown)` 仅硬检 `['marked']`；
    - `renderHtml` / `openWebLocalFile(html)` 移除对 `['hljs', 'dompurify']` 的前置拦截；
    - `renderDocx` / `openWebLocalFile(docx)` 仅硬检 `['mammoth']`；
@@ -246,3 +246,106 @@ flowchart LR
    - 更新 [docs/ARCHITECTURE.md](file:///d:/GitHub/FolioPrism/docs/ARCHITECTURE.md#L13-L30) 中“`shared/formats.js` 是唯一共享模块”的旧描述，补充 `src/shared/pdf_layout.js`；
    - 更新 [test/e2e_real_tts.js#L290](file:///d:/GitHub/FolioPrism/test/e2e_real_tts.js#L290) 对 `README.md` 图片数量的旧断言（`6` → 匹配当前实际数量）；
    - 发布前重新执行 `npm run dist` 与 `node scripts/verify-release.js` 更新 `dist/` 产物与 `app.asar`。
+
+---
+
+## 七、2026-11-30 复核：P4–P7 待办问题与修复状态
+
+> 本节在 1.6.0 发布后补充，复核基线为 `main` @ `9a65ab5`（1.6.0）。完整清单与逐条改法见 [OPEN_ISSUES_2026-11-30.md](OPEN_ISSUES_2026-11-30.md)。
+
+### 7.1 总览
+
+| 编号 | 问题 | 位置 | 状态 |
+| :--- | :--- | :--- | :--- |
+| P4 | 测试硬依赖一个未入库的 PDF 样本 | `test/pdf_fixes_unit.test.js:1127-1128` | **已关闭**（样本已随 1.6.0 入库） |
+| P5 | 工作区未跟踪的「噪音」文件 | `public/`、`docx_extract/`、根目录分析文档 | 待处理（低） |
+| P6 | 本报告 P0 的三处硬耦合 | `src/renderer/app.js`、`src/translator/index.js` | 第 1 条**已修复**（PR #9）；第 2、3 条待处理 |
+| P7 | 旧后端抽取测试与新 PDF.js 测试重叠且静默跳过 | `test/pdf_fixes_unit.test.js:529` | 待处理（中） |
+
+### 7.2 P4：测试硬依赖一个没入库的 PDF（已关闭）
+
+**大白话**：有个测试写死了「根目录必须有 `02-The-Unreasonable-Effectiveness-of-Data.pdf`，否则直接失败」。这个文件此前没提交进 git，别人克隆仓库或 CI 机器上没有它，测试就红——不是跳过，是失败。
+
+**位置**：`test/pdf_fixes_unit.test.js:1127-1128`
+
+```js
+const samplePdf = path.join(ROOT_DIR, '02-The-Unreasonable-Effectiveness-of-Data.pdf');
+assert.ok(fs.existsSync(samplePdf), 'sample PDF must exist for local pdf.js test');
+```
+
+**处理**：1.6.0 的提交 `9a65ab5` 已把该 PDF（385 KB）一并入库，CI 不再因缺文件失败。
+
+**长期建议**：把测试样本统一挪到 `test/fixtures/`，避免继续堆在仓库根目录；可选样本改用显式跳过（`t.skip()` 或提前 `return`），只有真正必要的样本才用硬断言。
+
+### 7.3 P5：工作区里的未跟踪「噪音」文件（低）
+
+**大白话**：仓库里躺着几样既没提交、也没被 `.gitignore` 忽略的东西：重构前旧 vendor 的残留副本 `public/`（约 1.5 MB）、拆 docx 留下的 `docx_extract/`、以及根目录几份个人分析文档。它们会一直出现在 `git status` 里，`git add .` 时很容易一起带进提交。
+
+**位置**：
+
+```
+public/                                     旧 vendor 副本（重构后已迁到 src/renderer/vendor/）
+docx_extract/                               临时解包的 docx 内容
+FolioPrism-重构方案.md / .html               个人分析文档
+FolioPrism-README属实性核验与演示方案-*.md
+FolioPrism 项目短板、不足与潜在风险评估报告.docx
+```
+
+**建议改法**：
+
+1. 把 `public/`、`docx_extract/` 加进 `.gitignore` 并删除本地副本（`src/renderer/vendor/` 才是唯一来源）。
+2. 个人分析文档二选一：归档进 `docs/` 后单独提交，或加入 `.gitignore` 只留在本地。
+3. 提交前用 `git status --short` 复核，确认没有把上述文件带进功能提交。
+
+### 7.4 P6：本报告 P0 的三处硬耦合（第 1 条已修复）
+
+**第 1 条：`ensureLib()` 硬门槛——已修复（PR #9）**
+
+- 现象：`highlight.js` 或 `DOMPurify` 任一缺失，Markdown / HTML / DOCX 直接打不开，并连带禁用双语、朗读、查词与目录。降级代码（`enhanceCode()`、`basicSanitize()`）本就存在，只是被入口拦死。
+- 现状：Markdown 只强依赖 `marked`；HTML 不再强依赖 `hljs` / `DOMPurify`；DOCX 只强依赖 `mammoth`；可选库缺失只在打开文档时提示一次并自动降级。
+- 回归测试：`test/text_render_unit.test.js` 的「Markdown opens when hljs is missing（optional library no longer blocks rendering）」。
+
+**第 2 条：`extractXlsxImages(wb)` 无兜底——待处理（下一优先项）**
+
+- 位置：`src/renderer/app.js:3007`（调用处）、`src/renderer/app.js:2861`（实现）。
+- 现象：`renderSheetBuffer()` 开启 `{ bookFiles: true }` 后直接调用 `extractXlsxImages(wb)`，调用处没有 `try/catch`。一旦读取 `wb.files` 或解析 WPS / Excel XML 图片映射抛错，整份 Excel 连纯文字表格都不显示。
+- 建议改法：用 `try { sheetImages = extractXlsxImages(wb); } catch (_) { sheetImages = new Map(); }` 包住，提图失败只降级为无图，不影响表格文字。
+
+**第 3 条：PDF 抽取的 Python 路径写死——待处理（优先级已降低）**
+
+- 位置：`src/translator/index.js:2239`（`extractPdfText`）、`src/translator/index.js:2487`（`extractPdfPages`）。
+- 现象：固定拼 `%APPDATA%\uv\tools\pdf2zh\Scripts\python.exe`，未复用 `findPdf2zhPython()`。用户自定义 `pdf.pdf2zhPath` 或改动 `UV_TOOL_DIR` 时，回退通道与 `startPdfTranslate()` 前置语言检测会找不到 Python。
+- 现状：1.6.0 后主流程已优先走本地 `pdf.js`，这两个函数只是回退路径与 `pdf2zh` 模式的前置检测，影响面已缩小。
+- 建议改法：改为 `findPdf2zhPython() || toolPythonPath()`。
+
+### 7.5 P7：旧后端抽取测试与新 PDF.js 测试重叠（中）
+
+**大白话**：`test/pdf_fixes_unit.test.js:529` 那条用例测的是后端 PyMuPDF 抽取，需要 pdf2zh 的 Python 环境；没装就静默 `return`（等于没测）。1.6.0 新增的 PDF.js 用例已覆盖同样的功能，两条重叠，旧的那条在多数机器上其实什么都没验证。
+
+**位置**：`test/pdf_fixes_unit.test.js:529`
+
+```js
+const py = translator.findPdf2zhPython();
+if (!py || !fs.existsSync(samplePdf)) return;   // 静默跳过，不报告
+```
+
+**建议改法**（二选一）：
+
+- **保留为回退路径测试**：把静默 `return` 改成显式跳过（Node 测试用 `t.skip('需要 pdf2zh 环境')`），输出里说明原因，避免「假装通过」。推荐此项，因为 `/api/pdf-pages` 回退路径仍在用。
+- **直接删除**：只保留 PDF.js 用例，减少重复与对 Python 环境的依赖。
+
+---
+
+## 八、第三方库耦合的修复顺序（结论）
+
+判断依据：**优先级 = 用户影响面 × 触发概率 ÷ 修复成本**。先修「一行代码能让现成兜底生效」的地方，再考虑需要改架构的地方。
+
+| 顺序 | 修什么 | 状态 | 理由 |
+| :--- | :--- | :--- | :--- |
+| 1 | 放宽 `ensureLib` 硬门槛 | **已修复（PR #9）** | 影响面最大：单个库缺失会拖垮 Markdown / HTML / DOCX 的打开及全部阅读交互；降级代码本就存在，改动仅几行 |
+| 2 | 给 `extractXlsxImages` 加 `try/catch` | 待处理（**下一项**） | 一处漏网导致整份 Excel 不可用；改动一行，收益直接 |
+| 3 | PDF 抽取改用 `findPdf2zhPython()` | 待处理 | 已降级为回退路径，影响面缩小 |
+| 4 | 拆分 `pdf2zh` 与 `edge-tts` 安装 | 待处理（P1） | 需要改安装流程与 UI，成本高，放到功能迭代 |
+| 5 | PDF 抽取彻底去 Python 化 | 1.6.0 已完成主流程 | 剩余回退路径可后续清理 |
+
+**为什么第 1 条最优先**：`highlight.js` / `DOMPurify` 由 `npm run setup` 从 `node_modules` 拷到 `vendor/`，用 `--ignore-scripts` 安装、升级依赖后忘了重跑、或打包漏拷都会触发；而一旦触发，是唯一「一个库坏了、半个应用不可用」的路径。修复成本又最低——`enhanceCode()` 与 `basicSanitize()` 的降级逻辑早已写好，放宽门槛即可让它们生效。
