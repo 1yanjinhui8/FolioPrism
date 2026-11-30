@@ -15,7 +15,43 @@ FolioPrism（棱阅）的版本改动记录。每个版本对应一个 GitHub Re
 - 新增 `.github/workflows/ci.yml`：Windows 跑 `npm ci → npm run setup → npm test → npm run verify`，Ubuntu 跑单元测试，提前暴露跨平台路径问题。
 - 三份「改动总结」合并进 `docs/CHANGELOG.md`。
 
+## 1.6.0
+
+PDF 流式阅读、译文朗读，以及把 PDF 文本抽取从 `pdf2zh` 解耦到本地 PDF.js。
+
+### 新增：PDF 流式阅读器
+
+- PDF 工具栏新增「流式阅读」按钮，与原来的原版 iframe 阅读可随时互切。
+- 按页渲染结构化正文：页内导航（上一页 / 页码下拉 / 下一页）、每页「翻译本页」「🔊 朗读本页」。
+- 支持三种显示模式（原文 / 双语 / 仅译文）与两种翻译粒度（逐段 / 逐句）；每段可单独点「译」。
+- 顶栏「双语」按钮在流式模式下改为循环切换视图；`Ctrl+F` 页内查找自动排除工具栏、页头与朗读按钮等非正文文本。
+- 译文与正文共用同一份翻译缓存；切换翻译服务 / 语言后自动清空流式阅读的旧译文。
+
+### 新增：译文朗读
+
+- 译文段落与译文句子都挂上独立朗读按钮，并按目标语言选择音色（如日语用 ja 音色、繁中用 zh-TW）。
+- 整篇朗读在「仅译文」模式下朗读译文本身，在「双语」模式下朗读原文。
+
+### 改进：PDF 文本抽取改用本地 PDF.js
+
+- 新增依赖 `pdfjs-dist`（`pdf.min.mjs`、`pdf.worker.min.mjs` 与 `pdfjs-cmaps/` 由 `npm run setup` 从 `node_modules` 拷贝到 `src/renderer/vendor/`）。
+- 新增前后端共享模块 `src/shared/pdf_layout.js`（UMD，浏览器与服务端同一份），负责多栏 XY-Cut 排序、去页眉页脚、修复首字下沉、英文断词与中日韩无空格拼接。
+- PDF 流式阅读与 PDF 朗读优先在本地用 PDF.js 抽取；抽取失败才回退到后端 `GET /api/pdf-pages`（PyMuPDF）。因此**未安装 `pdf2zh` 也能使用流式阅读与 PDF 朗读**。
+- 后端保留 `/api/pdf-pages` 与 `extractPdfPages` 作为回退路径。
+
+### 修复：测试与构建环境
+
+- 单元测试不再硬依赖 `src/renderer/vendor/xlsx.full.min.js`，缺失时回退到 `node_modules/xlsx`。
+- `package.json` 增加 `postinstall` / `pretest` / `preverify` 钩子，自动准备 vendor 资源（含新增的 PDF.js 文件与 cMap）。
+- 纯 Node.js 环境下加载 `src/main` 不再隐式 `require('electron')`，避免并行测试触发 Electron 二进制下载 / 解压冲突。
+- `npm run verify` 增加对 `/shared/pdf_layout.js`、`/vendor/pdf.min.mjs`、`/vendor/pdf.worker.min.mjs` 的静态资源检查。
+
+### 文档
+
+- 新增 `docs/THIRD_PARTY_COUPLING_AUDIT_2026-11-29.md`：第三方库与外部引擎的耦合 / 连带失效审计，并据此推进了本次 PDF.js 解耦。
+
 ## 1.5.3
+
 
 PDF 阅读体验与翻译稳定性修复。
 

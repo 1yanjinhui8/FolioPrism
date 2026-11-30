@@ -189,8 +189,11 @@ async function main() {
     const staticChecks = [
       ['/', 'GET /'],
       ['/shared/formats.js', 'GET /shared/formats.js'],
+      ['/shared/pdf_layout.js', 'GET /shared/pdf_layout.js'],
       ['/vendor/marked.min.js', 'GET /vendor/marked.min.js'],
       ['/vendor/highlight.min.js', 'GET /vendor/highlight.min.js'],
+      ['/vendor/pdf.min.mjs', 'GET /vendor/pdf.min.mjs'],
+      ['/vendor/pdf.worker.min.mjs', 'GET /vendor/pdf.worker.min.mjs'],
     ];
     for (const [p, label] of staticChecks) {
       try {

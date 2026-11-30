@@ -9,6 +9,7 @@ const vm = require('node:vm');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const translator = require('../src/translator');
+const pdfLayout = require('../src/shared/pdf_layout');
 const { readSystemTextScale } = require('../src/main');
 
 function parseAttrMap(raw) {
@@ -519,4 +520,733 @@ test('PDF2ZH_WRAPPER_SCRIPT splits >1000-char paragraphs without truncation or s
   assert.equal(chunks.join(''), longPara, 'joining chunks must preserve 100% of original text');
   assert.ok(chunks.some((c) => c.includes('{v10}')), '{v10} placeholder must stay intact');
   assert.ok(chunks.some((c) => c.includes('{v12}')), '{v12} placeholder must stay intact');
+});
+
+/* ------------------------------------------------------------------ */
+/* PDF 流式阅读：后端结构化抽取 + 前端逐页/逐段翻译与朗读联动              */
+/* ------------------------------------------------------------------ */
+
+test('translator.extractPdfPages extracts structured reading-order pages from sample PDF', async () => {
+  const py = translator.findPdf2zhPython();
+  const samplePdf = path.join(ROOT_DIR, '02-The-Unreasonable-Effectiveness-of-Data.pdf');
+  if (!py || !fs.existsSync(samplePdf)) return;
+
+  const pages = await translator.extractPdfPages(samplePdf);
+  assert.equal(pages.length, 5, 'sample PDF should have 5 pages');
+
+  for (let i = 0; i < pages.length; i++) {
+    assert.equal(pages[i].page, i + 1);
+    assert.ok(Array.isArray(pages[i].blocks) && pages[i].blocks.length > 0, `page ${i + 1} must have blocks`);
+    for (const blk of pages[i].blocks) {
+      assert.ok(blk.id && blk.text.trim().length > 0);
+      assert.ok(blk.kind === 'heading' || blk.kind === 'paragraph');
+    }
+  }
+
+  const p1Texts = pages[0].blocks.map((b) => b.text);
+  const titleIdx = p1Texts.findIndex((t) => t.includes('The Unreasonable Effectiveness of Data'));
+  const wignerIdx = p1Texts.findIndex((t) => t.includes('Eugene Wigner'));
+  const webScaleIdx = p1Texts.findIndex((t) => t.includes('Learning from Text at Web Scale'));
+  assert.ok(titleIdx >= 0, 'page 1 must contain paper title');
+  assert.equal(pages[0].blocks[titleIdx].kind, 'heading');
+  assert.ok(wignerIdx > titleIdx, 'Eugene Wigner drop-cap paragraph must come after title');
+  assert.ok(webScaleIdx > wignerIdx, 'right-column Web Scale section must come after Eugene Wigner paragraph');
+});
+
+function createPdfFlowHarness(opts) {
+  const o = opts || {};
+  const formatsCode = fs.readFileSync(path.join(ROOT_DIR, 'src', 'shared', 'formats.js'), 'utf8');
+  const appCode = fs.readFileSync(path.join(ROOT_DIR, 'src', 'renderer', 'app.js'), 'utf8');
+
+  const translateCalls = [];
+  const pdfPagesCalls = [];
+  const pdfTextCalls = [];
+  const audioInstances = [];
+
+  function matchSimple(el, sel) {
+    if (!el || el.nodeType !== 1 || !sel) return false;
+    let rest = sel;
+    const attrs = [];
+    rest = rest.replace(/\[([A-Za-z0-9_-]+)(?:=["']?([^"'\]]*)["']?)?\]/g, (_, k, v) => {
+      attrs.push([k, v]);
+      return '';
+    });
+    const idM = /#([A-Za-z0-9_-]+)/.exec(rest);
+    if (idM) {
+      if (el.id !== idM[1]) return false;
+      rest = rest.replace(idM[0], '');
+    }
+    const classes = [];
+    rest = rest.replace(/\.([A-Za-z0-9_-]+)/g, (_, cls) => {
+      classes.push(cls);
+      return '';
+    });
+    const tag = rest.trim();
+    if (tag && tag !== '*' && el.tagName !== tag.toUpperCase()) return false;
+    if (!classes.every((cls) => el._classSet.has(cls))) return false;
+    return attrs.every(([k, v]) => {
+      const got = el.getAttribute(k);
+      if (got === null && k.startsWith('data-')) {
+        const dk = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        return v === undefined ? el.dataset[dk] != null : el.dataset[dk] === v;
+      }
+      return v === undefined ? got !== null : got === v;
+    });
+  }
+
+  function parseSelItems(part) {
+    const tokens = part.replace(/\s*([>+])\s*/g, ' $1 ').trim().split(/\s+/).filter(Boolean);
+    const items = [];
+    for (const t of tokens) {
+      if (t === '>' || t === '+') items.push(t);
+      else {
+        if (items.length && items[items.length - 1] !== '>' && items[items.length - 1] !== '+') items.push(' ');
+        items.push(t);
+      }
+    }
+    return items;
+  }
+
+  function matchItems(node, items, idx, scopeRoot) {
+    if (idx < 0) return true;
+    const sel = items[idx];
+    if (sel === ':scope') return node === scopeRoot && idx === 0;
+    if (!matchSimple(node, sel)) return false;
+    if (idx === 0) return true;
+    const comb = items[idx - 1];
+    if (comb === '>') {
+      return !!node.parentNode && matchItems(node.parentNode, items, idx - 2, scopeRoot);
+    }
+    if (comb === '+') {
+      const prev = node.previousElementSibling;
+      return !!prev && matchItems(prev, items, idx - 2, scopeRoot);
+    }
+    let cur = node.parentNode;
+    while (cur) {
+      if (matchItems(cur, items, idx - 2, scopeRoot)) return true;
+      if (cur === scopeRoot) break;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  class MockText {
+    constructor(val) {
+      this.nodeType = 3;
+      this.nodeValue = String(val == null ? '' : val);
+      this.parentNode = null;
+    }
+    get textContent() { return this.nodeValue; }
+    set textContent(v) { this.nodeValue = String(v == null ? '' : v); }
+    get parentElement() { return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null; }
+    remove() {
+      if (!this.parentNode) return;
+      const i = this.parentNode.childNodes.indexOf(this);
+      if (i >= 0) this.parentNode.childNodes.splice(i, 1);
+      this.parentNode = null;
+    }
+    cloneNode() { return new MockText(this.nodeValue); }
+  }
+
+  class MockEl {
+    constructor(tag, id) {
+      this.nodeType = 1;
+      this.tagName = String(tag || 'DIV').toUpperCase();
+      this.id = id || '';
+      this.parentNode = null;
+      this.childNodes = [];
+      this._classSet = new Set();
+      this.style = {
+        _vars: {},
+        setProperty(k, v) { this._vars[k] = String(v); },
+      };
+      this.dataset = {};
+      this.listeners = {};
+      this.hidden = false;
+      this.value = '';
+      this.title = '';
+      this.disabled = false;
+      this.options = [];
+      this.attributes = {};
+      this.src = '';
+      this.classList = {
+        add: (...cls) => cls.forEach((c) => c && this._classSet.add(c)),
+        remove: (...cls) => cls.forEach((c) => c && this._classSet.delete(c)),
+        contains: (c) => this._classSet.has(c),
+        toggle: (c, f) => {
+          if (f === undefined) {
+            if (this._classSet.has(c)) this._classSet.delete(c);
+            else this._classSet.add(c);
+          } else if (f) this._classSet.add(c);
+          else this._classSet.delete(c);
+        },
+      };
+    }
+    get className() { return Array.from(this._classSet).join(' '); }
+    set className(val) { this._classSet = new Set(String(val || '').split(/\s+/).filter(Boolean)); }
+    get children() { return this.childNodes.filter((c) => c.nodeType === 1); }
+    get parentElement() { return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null; }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const i = this.parentNode.childNodes.indexOf(this);
+      return i >= 0 && i + 1 < this.parentNode.childNodes.length ? this.parentNode.childNodes[i + 1] : null;
+    }
+    get previousSibling() {
+      if (!this.parentNode) return null;
+      const i = this.parentNode.childNodes.indexOf(this);
+      return i > 0 ? this.parentNode.childNodes[i - 1] : null;
+    }
+    get nextElementSibling() {
+      let c = this.nextSibling;
+      while (c && c.nodeType !== 1) c = c.nextSibling;
+      return c || null;
+    }
+    get previousElementSibling() {
+      let c = this.previousSibling;
+      while (c && c.nodeType !== 1) c = c.previousSibling;
+      return c || null;
+    }
+    get textContent() { return this.childNodes.map((c) => c.textContent).join(''); }
+    set textContent(v) {
+      this.childNodes = [];
+      const s = String(v == null ? '' : v);
+      if (s) this.appendChild(new MockText(s));
+    }
+    get innerHTML() {
+      return this.childNodes
+        .map((c) => c.nodeType === 3 ? c.nodeValue : `<${c.tagName.toLowerCase()} class="${c.className}">${c.innerHTML}</${c.tagName.toLowerCase()}>`)
+        .join('');
+    }
+    set innerHTML(html) {
+      this.childNodes = [];
+      parseFragmentInto(this, String(html || ''));
+    }
+    appendChild(child) {
+      if (!child) return child;
+      if (child.parentNode) child.remove();
+      child.parentNode = this;
+      this.childNodes.push(child);
+      if (this.tagName === 'SELECT' && child.tagName === 'OPTION') {
+        this.options.push(child);
+      }
+      return child;
+    }
+    remove() {
+      if (!this.parentNode) return;
+      const i = this.parentNode.childNodes.indexOf(this);
+      if (i >= 0) this.parentNode.childNodes.splice(i, 1);
+      this.parentNode = null;
+    }
+    addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+    dispatchEvent(ev) { (this.listeners[ev.type] || []).forEach((fn) => fn(ev)); }
+    click() { this.dispatchEvent({ type: 'click', preventDefault() {}, stopPropagation() {} }); }
+    setAttribute(k, v) {
+      const val = String(v);
+      this.attributes[k] = val;
+      if (k === 'id') this.id = val;
+      else if (k === 'class') this.className = val;
+      else if (k === 'src') this.src = val;
+      else if (k === 'hidden') this.hidden = true;
+      else if (k.startsWith('data-')) {
+        const key = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        this.dataset[key] = val;
+      }
+    }
+    getAttribute(k) {
+      if (k === 'id') return this.id || null;
+      if (k === 'class') return this.className || null;
+      if (k === 'src') return this.src || null;
+      return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+    }
+    hasAttribute(k) { return this.getAttribute(k) !== null; }
+    cloneNode(deep) {
+      const c = new MockEl(this.tagName, this.id);
+      c.className = this.className;
+      c.dataset = Object.assign({}, this.dataset);
+      if (deep) for (const ch of this.childNodes) c.appendChild(ch.cloneNode(true));
+      return c;
+    }
+    closest(selList) {
+      const parts = String(selList).split(',').map((s) => s.trim()).filter(Boolean);
+      let cur = this;
+      while (cur) {
+        if (cur.nodeType === 1 && parts.some((p) => matchSimple(cur, p))) return cur;
+        cur = cur.parentNode;
+      }
+      return null;
+    }
+    querySelectorAll(selList) {
+      const out = [];
+      const seen = new Set();
+      const walk = (root, fn) => {
+        for (const ch of root.childNodes) {
+          fn(ch);
+          if (ch.nodeType === 1) walk(ch, fn);
+        }
+      };
+      const parts = String(selList).split(',').map((s) => s.trim()).filter(Boolean);
+      for (const part of parts) {
+        const items = parseSelItems(part);
+        walk(this, (node) => {
+          if (node === this || node.nodeType !== 1) return;
+          if (matchItems(node, items, items.length - 1, this) && !seen.has(node)) {
+            seen.add(node);
+            out.push(node);
+          }
+        });
+      }
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+    getBoundingClientRect() { return { top: 100, bottom: 150 }; }
+    scrollIntoView() {}
+  }
+
+  function parseFragmentInto(root, html) {
+    const stack = [root];
+    const tokenRe = /<\/?([A-Za-z][A-Za-z0-9]*)\b([^>]*)>|([^<]+)/g;
+    let m;
+    while ((m = tokenRe.exec(html)) !== null) {
+      const top = stack[stack.length - 1];
+      if (m[3] != null) {
+        top.appendChild(new MockText(decodeBasicEntities(m[3])));
+        continue;
+      }
+      const full = m[0];
+      const tag = m[1];
+      const rawAttrs = m[2] || '';
+      if (full.startsWith('</')) {
+        for (let i = stack.length - 1; i >= 1; i--) {
+          if (stack[i].tagName === tag.toUpperCase()) {
+            stack.length = i;
+            break;
+          }
+        }
+        continue;
+      }
+      const el = new MockEl(tag);
+      const attrs = parseAttrMap(rawAttrs);
+      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+      top.appendChild(el);
+      if (!/\/\s*>$/.test(full) && !/^(br|hr|img|input)$/i.test(tag)) stack.push(el);
+    }
+  }
+
+  class FakeAudio {
+    constructor(src) {
+      this.src = src;
+      this.preload = '';
+      this.paused = false;
+      this.error = null;
+      this.playbackRate = 1;
+      audioInstances.push(this);
+    }
+    play() { this.paused = false; return Promise.resolve(); }
+    pause() { this.paused = true; }
+    removeAttribute(k) { if (k === 'src') this.src = ''; }
+    load() {}
+  }
+
+  const rootDoc = new MockEl('HTML');
+  const body = new MockEl('BODY');
+  rootDoc.appendChild(body);
+  const fixedIds = {
+    content: new MockEl('ARTICLE', 'content'),
+    toc: new MockEl('NAV', 'toc'),
+    crumb: new MockEl('SPAN', 'crumb'),
+    toast: new MockEl('DIV', 'toast'),
+    progress: new MockEl('DIV', 'progress'),
+    continue: new MockEl('DIV', 'continue'),
+    'btn-bilingual': new MockEl('BUTTON', 'btn-bilingual'),
+    'btn-read': new MockEl('BUTTON', 'btn-read'),
+    'tts-bar': new MockEl('DIV', 'tts-bar'),
+    'tts-caption': new MockEl('SPAN', 'tts-caption'),
+    'tts-count': new MockEl('SPAN', 'tts-count'),
+    'tts-play': new MockEl('BUTTON', 'tts-play'),
+    'tts-prev': new MockEl('BUTTON', 'tts-prev'),
+    'tts-next': new MockEl('BUTTON', 'tts-next'),
+    'tts-stop': new MockEl('BUTTON', 'tts-stop'),
+    'tts-rate': new MockEl('SELECT', 'tts-rate'),
+    'tm-service': new MockEl('SELECT', 'tm-service'),
+    'tm-base': new MockEl('INPUT', 'tm-base'),
+    'tm-key': new MockEl('INPUT', 'tm-key'),
+    'tm-model': new MockEl('INPUT', 'tm-model'),
+    'tm-src-lang': new MockEl('SELECT', 'tm-src-lang'),
+    'tm-tgt-lang': new MockEl('SELECT', 'tm-tgt-lang'),
+    'tm-voice-en': new MockEl('SELECT', 'tm-voice-en'),
+    'tm-voice-zh': new MockEl('SELECT', 'tm-voice-zh'),
+    'tm-save': new MockEl('BUTTON', 'tm-save'),
+    'tm-install': new MockEl('BUTTON', 'tm-install'),
+    'trans-modal': new MockEl('DIV', 'trans-modal'),
+  };
+  fixedIds['tts-bar'].hidden = true;
+  fixedIds['trans-modal'].hidden = true;
+  fixedIds.progress.appendChild(new MockEl('I'));
+  const lightbox = new MockEl('DIV', 'lightbox');
+  lightbox.hidden = true;
+  ['lb-backdrop', 'lb-close', 'lb-prev', 'lb-next'].forEach((cls) => {
+    const ch = new MockEl('DIV');
+    ch.className = cls;
+    lightbox.appendChild(ch);
+  });
+  lightbox.appendChild(new MockEl('IMG', 'lb-img'));
+  fixedIds.lightbox = lightbox;
+  Object.values(fixedIds).forEach((el) => body.appendChild(el));
+
+  const fallbackBySel = new Map();
+  const queryInDoc = (sel) => {
+    const first = rootDoc.querySelector(sel);
+    if (first) return first;
+    if (!fallbackBySel.has(sel)) fallbackBySel.set(sel, new MockEl('DIV'));
+    return fallbackBySel.get(sel);
+  };
+
+  const jsonRes = (obj, status = 200) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => obj,
+    text: async () => JSON.stringify(obj),
+  });
+
+  const pagesPayload = o.pages || [];
+  const translateMap = o.translateMap || {};
+
+  const sandbox = {
+    console,
+    setTimeout,
+    clearTimeout,
+    URL,
+    Uint8Array,
+    AbortController,
+    performance: { now: () => Date.now() },
+    localStorage: {
+      _m: new Map(),
+      getItem(k) { return this._m.has(k) ? this._m.get(k) : null; },
+      setItem(k, v) { this._m.set(k, String(v)); },
+      removeItem(k) { this._m.delete(k); },
+    },
+    location: { origin: 'http://127.0.0.1:7788', reload() {} },
+    Audio: FakeAudio,
+    SpeechSynthesisUtterance: function (text) { this.text = text; this.lang = ''; this.rate = 1; },
+    speechSynthesis: { getVoices: () => [], speak() {}, cancel() {}, pause() {}, resume() {} },
+    document: {
+      readyState: 'complete',
+      body,
+      documentElement: { scrollHeight: 1000, clientHeight: 800, style: { setProperty() {} } },
+      querySelector: (s) => queryInDoc(s),
+      querySelectorAll: (s) => rootDoc.querySelectorAll(s),
+      getElementById: (id) => fixedIds[id] || null,
+      createElement: (t) => new MockEl(t),
+      createTreeWalker: () => ({ nextNode: () => null }),
+      addEventListener: () => {},
+    },
+    fetch: async (url, init) => {
+      const u = new URL(String(url));
+      if (u.pathname === '/api/config') return jsonRes({ defaultRoot: ROOT_DIR, defaultFile: '' });
+      if (u.pathname === '/api/translate/status') {
+        return jsonRes({
+          engine: { available: true, tts: { available: true } },
+          config: {
+            service: 'bing',
+            sourceLang: 'auto',
+            targetLang: 'zh-CN',
+            openai: {},
+            tts: { voiceEn: 'en-US-AriaNeural', voiceZh: 'zh-CN-XiaoxiaoNeural', rate: 0 },
+          },
+        });
+      }
+      if (u.pathname === '/api/pdf-translate/current') return jsonRes({ job: null, output: null });
+      if (u.pathname === '/api/raw') {
+        return {
+          ok: true,
+          status: 200,
+          arrayBuffer: async () => new Uint8Array([0x25, 0x50, 0x44, 0x46]).buffer,
+        };
+      }
+      if (u.pathname === '/api/pdf-pages') {
+        pdfPagesCalls.push(u.searchParams.get('path'));
+        if (o.failBackendPdfExtract) {
+          return jsonRes({ error: '需要先安装 PDF 引擎', code: 'engine-missing' }, 409);
+        }
+        return jsonRes({ path: u.searchParams.get('path'), pageCount: pagesPayload.length, pages: pagesPayload, lang: 'en', mtime: 1 });
+      }
+      if (u.pathname === '/api/pdf-text') {
+        pdfTextCalls.push(u.searchParams.get('path'));
+        if (o.failBackendPdfExtract) {
+          return jsonRes({ error: '需要先安装 PDF 引擎', code: 'engine-missing' }, 409);
+        }
+        return jsonRes({ path: u.searchParams.get('path'), pages: [], lang: 'en', mtime: 1 });
+      }
+      if (u.pathname === '/api/translate') {
+        const bodyReq = JSON.parse((init && init.body) || '{}');
+        const texts = bodyReq.texts || [];
+        translateCalls.push(texts.slice());
+        const translations = texts.map((t) =>
+          Object.prototype.hasOwnProperty.call(translateMap, t) ? translateMap[t] : '译：' + t
+        );
+        return jsonRes({ translations });
+      }
+      return jsonRes({});
+    },
+    NodeFilter: { SHOW_TEXT: 4 },
+    getSelection: () => null,
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+  };
+
+  sandbox.window = sandbox;
+  sandbox.window.addEventListener = () => {};
+  sandbox.window.scrollTo = () => {};
+  sandbox.DOMPurify = { sanitize: (h) => h };
+  if (o.pdfjsLib) sandbox.pdfjsLib = o.pdfjsLib;
+
+  vm.runInNewContext(formatsCode, sandbox, { filename: 'src/shared/formats.js' });
+  if (o.withPdfLayout) {
+    const layoutCode = fs.readFileSync(path.join(ROOT_DIR, 'src', 'shared', 'pdf_layout.js'), 'utf8');
+    vm.runInNewContext(layoutCode, sandbox, { filename: 'src/shared/pdf_layout.js' });
+  }
+  vm.runInNewContext(appCode, sandbox, { filename: 'src/renderer/app.js' });
+  return { sandbox, content: fixedIds.content, btnBilingual: fixedIds['btn-bilingual'], translateCalls, pdfPagesCalls, pdfTextCalls, audioInstances };
+}
+
+test('PDF flow reader supports toggle, paragraph translation, page translation, sentence granularity, and zh TTS', async () => {
+  const pages = [
+    {
+      page: 1,
+      blocks: [
+        { id: 'p1-b0', kind: 'heading', text: 'Introduction to Data' },
+        { id: 'p1-b1', kind: 'paragraph', text: 'Data drives modern machine learning systems effectively.' },
+      ],
+    },
+    {
+      page: 2,
+      blocks: [
+        { id: 'p2-b0', kind: 'paragraph', text: 'First page two sentence. Second page two sentence.' },
+      ],
+    },
+  ];
+  const translateMap = {
+    'Introduction to Data': '数据导论',
+    'Data drives modern machine learning systems effectively.': '数据有效驱动现代机器学习系统。',
+    'First page two sentence.': '第二页第一句。',
+    'Second page two sentence.': '第二页第二句。',
+  };
+
+  const { sandbox, content, btnBilingual, translateCalls, pdfPagesCalls, audioInstances } = createPdfFlowHarness({
+    pages,
+    translateMap,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  await sandbox.__reader.openFile('D:\\papers\\flow.pdf');
+  const frames = content.querySelector('#pdf-frames');
+  const flowRoot = content.querySelector('#pdf-flow');
+  const flowToggle = content.querySelector('#pdf-flow-toggle');
+  assert.ok(frames && flowRoot && flowToggle);
+  assert.equal(frames.hidden, false);
+  assert.equal(flowRoot.hidden, true);
+  assert.equal(pdfPagesCalls.length, 0);
+
+  // 1. 切换到流式阅读
+  flowToggle.click();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(frames.hidden, true);
+  assert.equal(flowRoot.hidden, false);
+  assert.equal(flowToggle.textContent, '原版 PDF');
+  assert.equal(pdfPagesCalls.length, 1);
+
+  const pageEls = content.querySelectorAll('.pdf-flow-page');
+  assert.equal(pageEls.length, 2);
+
+  // 2. 逐段翻译：只翻译第 1 页第 1 段，第 1 页第 2 段与第 2 页不触发翻译
+  const p1Blk0Btn = pageEls[0].querySelectorAll('.pdf-block-trans-btn')[0];
+  p1Blk0Btn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(translateCalls.length, 1);
+  assert.deepStrictEqual(Array.from(translateCalls[0]), ['Introduction to Data']);
+  const p1Blk0Zh = pageEls[0].querySelectorAll('.pdf-flow-block')[0].querySelector('.pdf-flow-zh');
+  assert.ok(p1Blk0Zh && p1Blk0Zh.textContent === '数据导论');
+  assert.equal(p1Blk0Zh.querySelectorAll(':scope > .tts-block-btn').length, 1);
+  assert.equal(pageEls[0].querySelector('.pdf-page-status').textContent, '已译 1/2 段');
+  assert.equal(pageEls[1].querySelector('.pdf-page-status').textContent, '共 1 段');
+
+  // 点击译文朗读按钮
+  p1Blk0Zh.querySelector(':scope > .tts-block-btn').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(p1Blk0Zh.classList.contains('tts-current'), true);
+  const u0 = new URL(audioInstances[0].src);
+  assert.equal(u0.searchParams.get('text'), '数据导论');
+  assert.equal(u0.searchParams.get('voice'), 'zh-CN-XiaoxiaoNeural');
+  sandbox.__reader.tts.stop();
+
+  // 3. 逐页翻译：只翻译第 1 页剩余未译段落，第 2 页仍未翻译
+  pageEls[0].querySelector('.pdf-page-trans-btn').click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(translateCalls.length, 2);
+  assert.deepStrictEqual(Array.from(translateCalls[1]), ['Data drives modern machine learning systems effectively.']);
+  assert.equal(pageEls[0].querySelector('.pdf-page-status').textContent, '已译 2/2 段');
+  assert.equal(pageEls[0].querySelector('.pdf-page-trans-btn').textContent, '已译本页');
+  assert.equal(pageEls[1].querySelector('.pdf-page-status').textContent, '共 1 段');
+
+  // 4. 切换为「逐句」粒度，逐段翻译第 2 页多句段落
+  content.querySelector('.pdf-flow-gran button[data-gran="sent"]').click();
+  pageEls[1].querySelector('.pdf-block-trans-btn').click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(translateCalls.length, 3);
+  assert.deepStrictEqual(Array.from(translateCalls[2]), ['First page two sentence.', 'Second page two sentence.']);
+  const p2ZhLines = pageEls[1].querySelectorAll('.bi-zh');
+  assert.equal(p2ZhLines.length, 2);
+  assert.equal(p2ZhLines[0].querySelectorAll(':scope > .tts-block-btn').length, 1);
+  assert.equal(p2ZhLines[1].querySelectorAll(':scope > .tts-block-btn').length, 1);
+
+  // 5. 顶部 #btn-bilingual 切到「仅译文」并触发全文朗读
+  btnBilingual.click();
+  assert.equal(flowRoot.classList.contains('flow-mode-zh'), true);
+  assert.equal(btnBilingual.textContent, '仅译文');
+
+  const beforeStart = audioInstances.length;
+  await sandbox.__reader.tts.start();
+  const segs = sandbox.__reader.tts.state.segments;
+  assert.deepStrictEqual(
+    Array.from(segs.map((s) => s.text)),
+    ['数据导论', '数据有效驱动现代机器学习系统。', '第二页第一句。', '第二页第二句。']
+  );
+  assert.equal(new URL(audioInstances[beforeStart].src).searchParams.get('voice'), 'zh-CN-XiaoxiaoNeural');
+  sandbox.__reader.tts.stop();
+
+  // 6. 切回原版 PDF 并验证原有缩放仍可用
+  flowToggle.click();
+  assert.equal(frames.hidden, false);
+  assert.equal(flowRoot.hidden, true);
+  assert.equal(flowToggle.textContent, '流式阅读');
+  assert.equal(btnBilingual.textContent, '双语');
+  sandbox.__reader.stepPdfZoom(1);
+  assert.ok(content.querySelector('.pdf-frame.active').src.includes('#zoom=115'));
+});
+
+test('FolioPdfLayout reconstructs real sample PDF pages via pdfjs-dist without pdf2zh', async () => {
+  const samplePdf = path.join(ROOT_DIR, '02-The-Unreasonable-Effectiveness-of-Data.pdf');
+  assert.ok(fs.existsSync(samplePdf), 'sample PDF must exist for local pdf.js test');
+
+  const pdfjs = await import('../node_modules/pdfjs-dist/legacy/build/pdf.mjs');
+  const data = new Uint8Array(fs.readFileSync(samplePdf));
+  const task = pdfjs.getDocument({ data, isEvalSupported: false, verbosity: 0 });
+  const doc = await task.promise;
+  const pages = [];
+  try {
+    for (let p = 1; p <= doc.numPages; p++) {
+      const page = await doc.getPage(p);
+      const vp = page.getViewport({ scale: 1 });
+      const tc = await page.getTextContent();
+      pages.push(pdfLayout.extractPageBlocks(tc.items, vp, p));
+      page.cleanup();
+    }
+  } finally {
+    await task.destroy();
+  }
+
+  assert.equal(pages.length, 5, 'sample PDF should have 5 pages');
+  for (let i = 0; i < pages.length; i++) {
+    assert.equal(pages[i].page, i + 1);
+    assert.ok(Array.isArray(pages[i].blocks) && pages[i].blocks.length > 0, `page ${i + 1} must have blocks`);
+    for (const blk of pages[i].blocks) {
+      assert.ok(blk.id && blk.text.trim().length > 0);
+      assert.ok(blk.kind === 'heading' || blk.kind === 'paragraph');
+    }
+  }
+
+  const p1Texts = pages[0].blocks.map((b) => b.text);
+  const titleIdx = p1Texts.findIndex((t) => t.includes('The Unreasonable Effectiveness of Data'));
+  const wignerIdx = p1Texts.findIndex((t) => t.includes('Eugene Wigner'));
+  const webScaleIdx = p1Texts.findIndex((t) => t.includes('Learning from Text at Web Scale'));
+  assert.ok(titleIdx >= 0, 'page 1 must contain paper title');
+  assert.equal(pages[0].blocks[titleIdx].kind, 'heading');
+  assert.ok(wignerIdx > titleIdx, 'Eugene Wigner drop-cap paragraph must come after title');
+  assert.ok(webScaleIdx > wignerIdx, 'right-column Web Scale section must come after Eugene Wigner paragraph');
+  assert.equal(
+    p1Texts[wignerIdx].includes('Learning from Text at Web Scale'),
+    false,
+    'left-column Eugene Wigner block must not merge with right-column heading'
+  );
+});
+
+test('FolioPdfLayout handles CJK joining, English hyphenation, footer noise, and two-column order', () => {
+  const viewport = { width: 600, height: 800, transform: [1, 0, 0, -1, 0, 800] };
+  const items = [
+    // 左栏：英文断词 + 第二段
+    { str: 'First column discusses compu-', width: 180, height: 10, transform: [10, 0, 0, 10, 50, 700], fontName: 'f1' },
+    { str: 'ting in modern systems.', width: 150, height: 10, transform: [10, 0, 0, 10, 50, 686], fontName: 'f1' },
+    // 右栏：中文无空格拼接
+    { str: '右栏第一行中文', width: 90, height: 10, transform: [10, 0, 0, 10, 340, 700], fontName: 'f2' },
+    { str: '接续第二行内容。', width: 90, height: 10, transform: [10, 0, 0, 10, 340, 686], fontName: 'f2' },
+    // 底部纯页码噪声（cy < 3% 或 > 97%）
+    { str: '9', width: 6, height: 8, transform: [8, 0, 0, 8, 297, 12], fontName: 'f1' },
+  ];
+
+  const res = pdfLayout.extractPageBlocks(items, viewport, 2);
+  assert.equal(res.page, 2);
+  assert.equal(res.blocks.length, 2, 'footer page number should be dropped and 2 columns preserved');
+  assert.equal(res.blocks[0].text, 'First column discusses computing in modern systems.');
+  assert.equal(res.blocks[1].text, '右栏第一行中文接续第二行内容。');
+});
+
+test('PDF flow reader and PDF TTS work locally via pdf.js when backend pdf2zh returns 409', async () => {
+  const mockPdfjsLib = {
+    GlobalWorkerOptions: { workerSrc: '' },
+    getDocument: () => ({
+      promise: Promise.resolve({
+        numPages: 1,
+        getPage: async () => ({
+          getViewport: () => ({ width: 600, height: 800, transform: [1, 0, 0, -1, 0, 800] }),
+          getTextContent: async () => ({
+            items: [
+              { str: 'Local PDF Heading', width: 160, height: 18, transform: [18, 0, 0, 18, 60, 720], fontName: 'f1' },
+              { str: 'Local extraction works without python engine.', width: 240, height: 10, transform: [10, 0, 0, 10, 60, 690], fontName: 'f2' },
+            ],
+          }),
+          cleanup() {},
+        }),
+        async cleanup() {},
+      }),
+      async destroy() {},
+    }),
+  };
+
+  const { sandbox, content, translateCalls, pdfPagesCalls, pdfTextCalls } = createPdfFlowHarness({
+    withPdfLayout: true,
+    pdfjsLib: mockPdfjsLib,
+    failBackendPdfExtract: true,
+    translateMap: {
+      'Local PDF Heading': '本地 PDF 标题',
+      'Local extraction works without python engine.': '无需 Python 引擎即可完成本地抽取。',
+    },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  await sandbox.__reader.openFile('D:\\papers\\local_only.pdf');
+  const flowToggle = content.querySelector('#pdf-flow-toggle');
+  flowToggle.click();
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(pdfPagesCalls.length, 0, 'must not call /api/pdf-pages when local pdf.js succeeds');
+  assert.ok(
+    mockPdfjsLib.GlobalWorkerOptions.workerSrc.endsWith('/vendor/pdf.worker.min.mjs'),
+    'must configure local workerSrc'
+  );
+  const pageEls = content.querySelectorAll('.pdf-flow-page');
+  assert.equal(pageEls.length, 1);
+
+  pageEls[0].querySelector('.pdf-page-trans-btn').click();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(translateCalls.length, 1);
+  assert.deepStrictEqual(Array.from(translateCalls[0]), [
+    'Local PDF Heading',
+    'Local extraction works without python engine.',
+  ]);
+
+  // 切回原版 PDF 视图并触发 PDF 全文朗读，也不应调用 /api/pdf-text
+  flowToggle.click();
+  await sandbox.__reader.tts.start();
+  assert.equal(pdfTextCalls.length, 0, 'must not call /api/pdf-text when local pdfPagesCache/pdf.js succeeds');
+  assert.ok(sandbox.__reader.tts.state.segments.length >= 2);
+  sandbox.__reader.tts.stop();
 });

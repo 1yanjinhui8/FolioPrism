@@ -48,14 +48,15 @@
 
   /* ------------------------------------------------------------ 第三方库 */
 
-  const lib = { marked: null, hljs: null, mammoth: null, XLSX: null, dompurify: null };
+  const lib = { marked: null, hljs: null, mammoth: null, XLSX: null, dompurify: null, pdfjs: null };
 
   const LIB_LABEL = {
     marked: 'Markdown 渲染',
     hljs: '代码高亮',
     mammoth: 'Word 解析',
     XLSX: 'Excel 解析',
-    dompurify: 'HTML 消毒'
+    dompurify: 'HTML 消毒',
+    pdfjs: 'PDF 解析'
   };
 
   function grabLib(name) {
@@ -64,7 +65,104 @@
     if (name === 'mammoth') return window.mammoth || null;
     if (name === 'XLSX') return window.XLSX || null;
     if (name === 'dompurify') return window.DOMPurify || null;
+    if (name === 'pdfjs') return window.pdfjsLib || null;
     return null;
+  }
+
+  let pdfjsLoadPromise = null;
+
+  /** 按需加载本地 vendor/pdf.min.mjs，并配置本地 worker 路径 */
+  async function loadPdfJs() {
+    if (lib.pdfjs) return lib.pdfjs;
+    if (window.pdfjsLib) {
+      lib.pdfjs = window.pdfjsLib;
+    } else {
+      if (!pdfjsLoadPromise) {
+        pdfjsLoadPromise = (async () => {
+          try {
+            const mod = await import('/vendor/pdf.min.mjs');
+            return mod && (mod.getDocument ? mod : mod.default || null);
+          } catch (_) {
+            return null;
+          }
+        })();
+      }
+      lib.pdfjs = await pdfjsLoadPromise;
+    }
+    if (
+      lib.pdfjs &&
+      lib.pdfjs.GlobalWorkerOptions &&
+      !lib.pdfjs.GlobalWorkerOptions.workerSrc
+    ) {
+      lib.pdfjs.GlobalWorkerOptions.workerSrc = new URL(
+        '/vendor/pdf.worker.min.mjs',
+        location.origin
+      ).toString();
+    }
+    return lib.pdfjs;
+  }
+
+  /** 使用本地 PDF.js 与 FolioPdfLayout 抽取结构化分页，解耦后端 pdf2zh/fitz */
+  async function extractPdfPagesLocal(filePath) {
+    const layout = window.FolioPdfLayout;
+    if (!layout || typeof layout.extractPageBlocks !== 'function') return null;
+    const pdfjs = await loadPdfJs();
+    if (!pdfjs || typeof pdfjs.getDocument !== 'function') return null;
+
+    const res = await fetch(rawUrl(filePath));
+    if (!res.ok) {
+      throw Object.assign(new Error('HTTP ' + res.status), { status: res.status, requestUrl: rawUrl(filePath) });
+    }
+    const buf = await res.arrayBuffer();
+    const task = pdfjs.getDocument({
+      data: new Uint8Array(buf),
+      cMapUrl: new URL('/vendor/pdfjs-cmaps/', location.origin).toString(),
+      cMapPacked: true,
+      isEvalSupported: false,
+      useSystemFonts: true,
+      verbosity: 0,
+    });
+    const pdfDoc = await task.promise;
+    const pages = [];
+    try {
+      const total = Number(pdfDoc.numPages) || 0;
+      for (let p = 1; p <= total; p++) {
+        const page = await pdfDoc.getPage(p);
+        try {
+          const viewport = page.getViewport({ scale: 1 });
+          const tc = await page.getTextContent();
+          pages.push(layout.extractPageBlocks(tc && tc.items ? tc.items : [], viewport, p));
+        } finally {
+          if (page && typeof page.cleanup === 'function') {
+            try { page.cleanup(); } catch (_) {}
+          }
+        }
+      }
+    } finally {
+      try {
+        if (pdfDoc && typeof pdfDoc.cleanup === 'function') await pdfDoc.cleanup();
+      } catch (_) {}
+      try {
+        if (pdfDoc && typeof pdfDoc.destroy === 'function') await pdfDoc.destroy();
+        else if (task && typeof task.destroy === 'function') await task.destroy();
+      } catch (_) {}
+    }
+
+    const sample = pages
+      .slice(0, 2)
+      .map((pg) => (pg.blocks || []).map((b) => b.text).join(' '))
+      .join(' ')
+      .slice(0, 4000);
+    const lang = guessDocLang(sample);
+
+    return {
+      path: filePath,
+      pageCount: pages.length,
+      pages,
+      lang,
+      sample,
+      source: 'pdfjs',
+    };
   }
 
   /**
@@ -233,7 +331,8 @@
     systemTextScale: 1,
     pdfZoom: 100,
     onPdfZoomChanged: null,
-    onPdfConfigChanged: null
+    onPdfConfigChanged: null,
+    pdfFlow: null
   };
 
   const LS = {
@@ -406,6 +505,8 @@
     nl: 'nl-NL-ColetteNeural',
     pl: 'pl-PL-ZofiaNeural'
   };
+
+  const LATIN_TTS_LANGS = new Set(['en', 'fr', 'de', 'es', 'pt', 'it', 'nl', 'pl', 'tr', 'vi', 'id']);
 
   /* ------------------------------------------------------------ toast */
 
@@ -704,6 +805,7 @@
     document.body.classList.remove('pdf-view');
     state.onPdfZoomChanged = null;
     state.onPdfConfigChanged = null;
+    state.pdfFlow = null;
     state.translatable = false;
     state.docLang = '';
     state.isWebLocalFile = false;
@@ -840,6 +942,7 @@
     document.body.classList.remove('pdf-view');
     state.onPdfZoomChanged = null;
     state.onPdfConfigChanged = null;
+    state.pdfFlow = null;
     state.translatable = false;
     state.docLang = '';
     state.isWebLocalFile = true;
@@ -1454,6 +1557,7 @@
       '<button type="button" class="btn btn-mini" id="pdf-zoom-inc" aria-label="放大 PDF">A+</button>' +
       '</span>' +
       '<button class="btn btn-mini" id="pdf-read">🔊 朗读</button>' +
+      '<button type="button" class="btn btn-mini" id="pdf-flow-toggle" title="切换为可逐页翻译、逐段翻译与逐段朗读的流式阅读视图">流式阅读</button>' +
       '<button class="btn btn-mini btn-primary" id="pdf-translate">双语翻译</button>' +
       '<span class="pdf-modes" id="pdf-modes" hidden>' +
       '<button type="button" data-mode="src">原文</button>' +
@@ -1471,12 +1575,18 @@
       '<pre class="pdf-log" id="pdf-log" hidden></pre>' +
       '<div class="pdf-frames" id="pdf-frames">' +
       '<iframe class="pdf-frame active" data-frame="src" data-zoom="' + initZoom + '" data-version="0" src="' + escapeAttr(buildPdfFrameUrl(url, initZoom)) + '"></iframe>' +
-      '</div>';
+      '</div>' +
+      '<div class="pdf-flow" id="pdf-flow" hidden></div>';
     c.innerHTML = '';
     c.appendChild(wrap);
     clearToc();
 
     const frames = $('#pdf-frames');
+    const flowRoot = $('#pdf-flow');
+    const flowToggleBtn = $('#pdf-flow-toggle');
+    if (flowRoot && flowRoot.style && typeof flowRoot.style.setProperty === 'function') {
+      flowRoot.style.setProperty('--pdf-flow-scale', String(initZoom / 100));
+    }
     const btn = $('#pdf-translate');
     const readBtn = $('#pdf-read');
     if (readBtn) readBtn.addEventListener('click', startArticle);
@@ -1498,6 +1608,22 @@
     let renderVersion = 0;
     let cancelled = false;
     let currentJobId = '';
+
+    let flowActive = false;
+    let flowLoaded = false;
+    let flowLoading = false;
+    let flowGen = 0;
+    let flowView = 'dual'; // src | dual | zh
+    let flowGran = 'para'; // para | sent
+    let flowCurrentPage = 1;
+    let flowPendingReadPage = null;
+    let pageRecs = [];
+    let flowBarEl = null;
+    let flowBodyEl = null;
+    let flowPageSelectEl = null;
+    let flowPrevBtn = null;
+    let flowNextBtn = null;
+    let flowTransPageBtn = null;
 
     /** 用户可能已经切去别的文件，回调里别再动这份 PDF 的界面 */
     const alive = () => state.currentFile === filePath;
@@ -1539,9 +1665,726 @@
       $$('button', modes).forEach((b) => b.classList.toggle('active', b.dataset.mode === name));
     }
 
+    function syncTopBilingualButton() {
+      const topBtn = $('#btn-bilingual');
+      if (!topBtn || !alive()) return;
+      if (!flowActive) {
+        topBtn.classList.remove('active');
+        topBtn.textContent = '双语';
+        return;
+      }
+      topBtn.classList.toggle('active', flowView !== 'src');
+      topBtn.textContent = flowView === 'dual' ? '双语 ✓' : flowView === 'zh' ? '仅译文' : '双语';
+    }
+
+    function syncFlowViewClass() {
+      if (!flowRoot) return;
+      flowRoot.classList.remove('flow-mode-src', 'flow-mode-dual', 'flow-mode-zh');
+      flowRoot.classList.add('flow-mode-' + flowView);
+      if (flowBarEl) {
+        $$('.pdf-flow-view button', flowBarEl).forEach((b) => {
+          b.classList.toggle('active', b.dataset.view === flowView);
+        });
+      }
+      syncTopBilingualButton();
+    }
+
+    function syncFlowGranButtons() {
+      if (!flowBarEl) return;
+      $$('.pdf-flow-gran button', flowBarEl).forEach((b) => {
+        b.classList.toggle('active', b.dataset.gran === flowGran);
+      });
+    }
+
+    function syncFlowPageNav() {
+      if (flowPageSelectEl) flowPageSelectEl.value = String(flowCurrentPage);
+      if (flowPrevBtn) flowPrevBtn.disabled = flowCurrentPage <= 1;
+      if (flowNextBtn) flowNextBtn.disabled = flowCurrentPage >= pageRecs.length;
+    }
+
+    function goToFlowPage(pageNum) {
+      const total = pageRecs.length;
+      if (!total) return;
+      const p = Math.max(1, Math.min(total, parseInt(pageNum, 10) || 1));
+      flowCurrentPage = p;
+      syncFlowPageNav();
+      const rec = pageRecs[p - 1];
+      if (rec && rec.sectionEl && typeof rec.sectionEl.scrollIntoView === 'function') {
+        rec.sectionEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }
+
+    function updatePageStatus(rec) {
+      if (!rec) return;
+      const total = rec.blocks.length;
+      const done = rec.blocks.filter((b) => b.hasTrans).length;
+      if (rec.statusEl) {
+        rec.statusEl.textContent = done > 0 ? '已译 ' + done + '/' + total + ' 段' : '共 ' + total + ' 段';
+      }
+      if (rec.transBtn && !rec.translating) {
+        const translatableTotal = rec.blocks.filter((b) => !shouldSkipTranslation(b.text)).length;
+        rec.transBtn.textContent = translatableTotal > 0 && done >= translatableTotal ? '已译本页' : '翻译本页';
+      }
+    }
+
+    function renderBlockTranslation(blk) {
+      if (!blk || !blk.transWrap) return;
+      blk.transWrap.innerHTML = '';
+      blk.sentLines = [];
+      blk.blockEl.classList.remove('has-trans', 'pdf-flow-sent-mode');
+
+      if (flowGran === 'sent') {
+        const rawSents = splitSentences(blk.text);
+        const sents = rawSents.length ? rawSents : [{ text: blk.text }];
+        const cachedCount = sents.filter((s) => !!(bi.cache.get(s.text) || (blk.sentMap && blk.sentMap.get(s.text)))).length;
+        if (!blk.sentActive && cachedCount === 0) {
+          blk.hasTrans = false;
+          if (blk.transBtn && !blk.translating) {
+            blk.transBtn.textContent = '译';
+            blk.transBtn.classList.remove('translated');
+          }
+          return;
+        }
+        const holder = document.createElement('div');
+        holder.className = 'bi-lines';
+        let anyTrans = false;
+        sents.forEach((s) => {
+          const en = document.createElement('div');
+          en.className = 'bi-en';
+          const enSpan = document.createElement('span');
+          enSpan.className = 'pdf-flow-src-text';
+          enSpan.textContent = s.text;
+          en.appendChild(enSpan);
+          en.appendChild(makeTtsButton(s.text, en));
+
+          const zhEl = document.createElement('div');
+          zhEl.className = 'bi-zh';
+          const zh = (blk.sentMap && blk.sentMap.get(s.text)) || bi.cache.get(s.text) || '';
+          if (zh) {
+            anyTrans = true;
+            setTranslatedNodeText(zhEl, zh);
+            zhEl.classList.add('filled');
+            en.classList.add('has-trans');
+          }
+          holder.appendChild(en);
+          holder.appendChild(zhEl);
+          blk.sentLines.push({ text: s.text, enEl: en, zhEl: zhEl });
+        });
+        blk.transWrap.appendChild(holder);
+        blk.blockEl.classList.add('pdf-flow-sent-mode');
+        blk.hasTrans = anyTrans;
+        if (anyTrans) blk.blockEl.classList.add('has-trans');
+        if (blk.transBtn && !blk.translating) {
+          blk.transBtn.textContent = anyTrans ? '已译' : '译';
+          blk.transBtn.classList.toggle('translated', anyTrans);
+        }
+        return;
+      }
+
+      const tr = blk.translated || bi.cache.get(blk.text) || '';
+      if (tr) {
+        blk.translated = tr;
+        blk.hasTrans = true;
+        const zhEl = document.createElement('div');
+        zhEl.className = 'pdf-flow-zh trans-block';
+        setTranslatedNodeText(zhEl, tr);
+        blk.transWrap.appendChild(zhEl);
+        blk.blockEl.classList.add('has-trans');
+        if (blk.transBtn && !blk.translating) {
+          blk.transBtn.textContent = '已译';
+          blk.transBtn.classList.add('translated');
+        }
+      } else {
+        blk.hasTrans = false;
+        if (blk.transBtn && !blk.translating) {
+          blk.transBtn.textContent = '译';
+          blk.transBtn.classList.remove('translated');
+        }
+      }
+    }
+
+    async function translateFlowBlock(blk) {
+      if (!blk || blk.translating) return;
+      if (flowView === 'src') {
+        flowView = 'dual';
+        syncFlowViewClass();
+      }
+      if (flowGran === 'para') {
+        if (shouldSkipTranslation(blk.text)) {
+          toast('该段已是目标语言，无需翻译');
+          return;
+        }
+        const cached = bi.cache.get(blk.text);
+        if (cached) {
+          blk.translated = cached;
+          renderBlockTranslation(blk);
+          updatePageStatus(blk.pageRec);
+          return;
+        }
+        const gen = flowGen;
+        blk.translating = true;
+        blk.transBtn.disabled = true;
+        blk.transBtn.textContent = '译中…';
+        try {
+          const r = await apiPost('/api/translate', { texts: [blk.text] });
+          if (!alive() || gen !== flowGen) return;
+          const tr = r && r.translations && r.translations[0] ? String(r.translations[0]).trim() : '';
+          if (!tr) {
+            toast('本段翻译失败，请稍后重试', 'warn');
+            return;
+          }
+          if (tr !== blk.text) bi.cache.set(blk.text, tr);
+          blk.translated = tr;
+        } catch (e) {
+          if (alive() && gen === flowGen) toast('翻译失败：' + e.message, 'err');
+        } finally {
+          blk.translating = false;
+          if (alive() && gen === flowGen) {
+            blk.transBtn.disabled = false;
+            renderBlockTranslation(blk);
+            updatePageStatus(blk.pageRec);
+          }
+        }
+        return;
+      }
+
+      const rawSents = splitSentences(blk.text);
+      const sents = rawSents.length ? rawSents : [{ text: blk.text }];
+      const unique = [];
+      const seen = Object.create(null);
+      sents.forEach((s) => {
+        if (shouldSkipTranslation(s.text)) return;
+        if (!seen[s.text]) {
+          seen[s.text] = true;
+          unique.push(s.text);
+        }
+      });
+      if (!unique.length) {
+        toast('该段已是目标语言，无需翻译');
+        return;
+      }
+      const missing = unique.filter((t) => !bi.cache.has(t));
+      blk.sentActive = true;
+      if (!missing.length) {
+        renderBlockTranslation(blk);
+        updatePageStatus(blk.pageRec);
+        return;
+      }
+      const gen = flowGen;
+      blk.translating = true;
+      blk.transBtn.disabled = true;
+      blk.transBtn.textContent = '译中…';
+      try {
+        for (let i = 0; i < missing.length; i += 20) {
+          if (!alive() || gen !== flowGen) return;
+          const part = missing.slice(i, i + 20);
+          const r = await apiPost('/api/translate', { texts: part });
+          if (!alive() || gen !== flowGen) return;
+          const trs = (r && r.translations) || [];
+          part.forEach((t, j) => {
+            const zh = trs[j] ? String(trs[j]).trim() : '';
+            if (zh && zh !== t) bi.cache.set(t, zh);
+            if (zh) blk.sentMap.set(t, zh);
+          });
+        }
+      } catch (e) {
+        if (alive() && gen === flowGen) toast('翻译失败：' + e.message, 'err');
+      } finally {
+        blk.translating = false;
+        if (alive() && gen === flowGen) {
+          blk.transBtn.disabled = false;
+          renderBlockTranslation(blk);
+          updatePageStatus(blk.pageRec);
+        }
+      }
+    }
+
+    async function translateFlowPage(pageNum) {
+      const pNum = parseInt(pageNum, 10) || flowCurrentPage || 1;
+      const rec = pageRecs.find((r) => r.page === pNum);
+      if (!rec || rec.translating) return;
+      flowCurrentPage = pNum;
+      syncFlowPageNav();
+      if (flowView === 'src') {
+        flowView = 'dual';
+        syncFlowViewClass();
+      }
+
+      const unique = [];
+      const seen = Object.create(null);
+      rec.blocks.forEach((blk) => {
+        if (flowGran === 'sent') {
+          const rawSents = splitSentences(blk.text);
+          const sents = rawSents.length ? rawSents : [{ text: blk.text }];
+          sents.forEach((s) => {
+            if (shouldSkipTranslation(s.text)) return;
+            if (!seen[s.text]) {
+              seen[s.text] = true;
+              unique.push(s.text);
+            }
+          });
+        } else {
+          if (shouldSkipTranslation(blk.text)) return;
+          if (!seen[blk.text]) {
+            seen[blk.text] = true;
+            unique.push(blk.text);
+          }
+        }
+      });
+
+      if (!unique.length) {
+        toast('第 ' + pNum + ' 页没有需要翻译的段落');
+        return;
+      }
+
+      const missing = unique.filter((t) => !bi.cache.has(t));
+      const total = unique.length;
+      let done = total - missing.length;
+
+      if (!missing.length) {
+        rec.blocks.forEach((blk) => {
+          if (flowGran === 'sent') blk.sentActive = true;
+          else blk.translated = bi.cache.get(blk.text) || blk.translated;
+          renderBlockTranslation(blk);
+        });
+        updatePageStatus(rec);
+        toast('第 ' + pNum + ' 页已全部翻译');
+        return;
+      }
+
+      const gen = flowGen;
+      rec.translating = true;
+      if (rec.transBtn) {
+        rec.transBtn.disabled = true;
+        rec.transBtn.textContent = '译 ' + done + '/' + total;
+      }
+      if (flowTransPageBtn) {
+        flowTransPageBtn.disabled = true;
+        flowTransPageBtn.textContent = '译第 ' + pNum + ' 页 ' + done + '/' + total;
+      }
+
+      let failed = 0;
+      try {
+        const BATCH = 20;
+        for (let i = 0; i < missing.length; i += BATCH) {
+          if (!alive() || gen !== flowGen) return;
+          const part = missing.slice(i, i + BATCH);
+          const r = await apiPost('/api/translate', { texts: part });
+          if (!alive() || gen !== flowGen) return;
+          const trs = (r && r.translations) || [];
+          let got = 0;
+          part.forEach((t, j) => {
+            const zh = trs[j] ? String(trs[j]).trim() : '';
+            if (!zh) {
+              failed++;
+              return;
+            }
+            if (zh !== t) bi.cache.set(t, zh);
+            got++;
+          });
+          done += got;
+          rec.blocks.forEach((blk) => {
+            if (flowGran === 'sent') {
+              blk.sentActive = true;
+            } else {
+              const cached = bi.cache.get(blk.text);
+              if (cached) blk.translated = cached;
+            }
+            renderBlockTranslation(blk);
+          });
+          updatePageStatus(rec);
+          if (rec.transBtn) rec.transBtn.textContent = '译 ' + done + '/' + total;
+          if (flowTransPageBtn) flowTransPageBtn.textContent = '译第 ' + pNum + ' 页 ' + done + '/' + total;
+        }
+        if (alive() && gen === flowGen) {
+          if (failed) toast('第 ' + pNum + ' 页已翻译，但有 ' + failed + ' 处失败，可再次点击重试', 'warn');
+          else toast('第 ' + pNum + ' 页翻译完成');
+        }
+      } catch (e) {
+        if (alive() && gen === flowGen) toast('第 ' + pNum + ' 页翻译失败：' + e.message, 'err');
+      } finally {
+        rec.translating = false;
+        if (alive() && gen === flowGen) {
+          if (rec.transBtn) rec.transBtn.disabled = false;
+          if (flowTransPageBtn) {
+            flowTransPageBtn.disabled = false;
+            flowTransPageBtn.textContent = '逐页翻译';
+          }
+          updatePageStatus(rec);
+        }
+      }
+    }
+
+    function clearFlowTranslations() {
+      flowGen++;
+      pageRecs.forEach((rec) => {
+        rec.translating = false;
+        if (rec.transBtn) rec.transBtn.disabled = false;
+        rec.blocks.forEach((blk) => {
+          blk.translating = false;
+          blk.translated = '';
+          blk.hasTrans = false;
+          blk.sentActive = false;
+          blk.sentMap.clear();
+          blk.sentLines = [];
+          if (blk.transBtn) blk.transBtn.disabled = false;
+          renderBlockTranslation(blk);
+        });
+        updatePageStatus(rec);
+      });
+      if (flowTransPageBtn) {
+        flowTransPageBtn.disabled = false;
+        flowTransPageBtn.textContent = '逐页翻译';
+      }
+    }
+
+    function setFlowView(view) {
+      flowView = view === 'src' || view === 'zh' ? view : 'dual';
+      syncFlowViewClass();
+    }
+
+    function setFlowGran(gran) {
+      flowGran = gran === 'sent' ? 'sent' : 'para';
+      syncFlowGranButtons();
+      pageRecs.forEach((rec) => {
+        rec.blocks.forEach((blk) => renderBlockTranslation(blk));
+        updatePageStatus(rec);
+      });
+    }
+
+    function collectFlowSegments(onlyPage) {
+      const segs = [];
+      const zhOnly = flowView === 'zh';
+      const tgtLang = targetLang();
+      const pushSeg = (raw, extra) => {
+        const maxLen = segs.length === 0 ? 160 : 800;
+        splitLongPiece(raw, maxLen).forEach((piece) => {
+          if (/\p{L}/u.test(piece)) segs.push(Object.assign({ text: piece }, extra || {}));
+        });
+      };
+
+      pageRecs.forEach((rec) => {
+        if (onlyPage != null && rec.page !== onlyPage) return;
+        rec.blocks.forEach((blk) => {
+          if (flowGran === 'sent' && blk.sentLines && blk.sentLines.length) {
+            blk.sentLines.forEach((line) => {
+              if (zhOnly) {
+                const zhText = readableTranslationText(line.zhEl);
+                if (zhText) {
+                  pushSeg(zhText, { el: line.zhEl, lang: tgtLang, page: rec.page });
+                  return;
+                }
+              }
+              pushSeg(line.text, { el: line.enEl, page: rec.page });
+            });
+            return;
+          }
+          if (zhOnly && blk.hasTrans) {
+            const zhEl = blk.transWrap.querySelector('.pdf-flow-zh');
+            const zhText = readableTranslationText(zhEl);
+            if (zhText) {
+              splitSentences(zhText).forEach((s) => {
+                pushSeg(s.text, { el: zhEl, lang: tgtLang, page: rec.page });
+              });
+              return;
+            }
+          }
+          splitSentences(blk.text).forEach((s) => {
+            pushSeg(s.text, { el: blk.srcEl, page: rec.page });
+          });
+        });
+      });
+      return segs;
+    }
+
+    function readFlowPage(pageNum) {
+      if (tts.mode !== 'idle') stopTts();
+      flowPendingReadPage = pageNum;
+      startArticle();
+    }
+
+    function renderFlowPages(data) {
+      if (!flowRoot) return;
+      const pages = (data && Array.isArray(data.pages)) ? data.pages : [];
+      pageRecs = [];
+      flowRoot.innerHTML = '';
+
+      if (!pages.length) {
+        flowRoot.innerHTML = '<div class="pdf-flow-loading">这篇 PDF 没有可提取的正文文字（可能是纯扫描图片 PDF），请使用原版 PDF 视图阅读。</div>';
+        return;
+      }
+
+      const bar = document.createElement('div');
+      bar.className = 'pdf-flow-bar';
+      bar.innerHTML =
+        '<div class="pdf-flow-group">' +
+        '<button type="button" class="btn btn-mini" id="pdf-flow-prev">上一页</button>' +
+        '<select id="pdf-flow-page" class="pdf-flow-page-select" aria-label="选择 PDF 页码"></select>' +
+        '<button type="button" class="btn btn-mini" id="pdf-flow-next">下一页</button>' +
+        '<button type="button" class="btn btn-mini btn-primary" id="pdf-flow-trans-page">逐页翻译</button>' +
+        '</div>' +
+        '<div class="pdf-flow-group">' +
+        '<span class="pdf-flow-seg pdf-flow-gran" role="group" aria-label="翻译粒度">' +
+        '<button type="button" data-gran="para" class="active">逐段</button>' +
+        '<button type="button" data-gran="sent">逐句</button>' +
+        '</span>' +
+        '<span class="pdf-flow-seg pdf-flow-view" role="group" aria-label="显示模式">' +
+        '<button type="button" data-view="src">原文</button>' +
+        '<button type="button" data-view="dual" class="active">双语</button>' +
+        '<button type="button" data-view="zh">仅译文</button>' +
+        '</span>' +
+        '</div>';
+
+      const bodyEl = document.createElement('div');
+      bodyEl.className = 'pdf-flow-body';
+      const innerEl = document.createElement('div');
+      innerEl.className = 'pdf-flow-inner';
+      bodyEl.appendChild(innerEl);
+
+      flowRoot.appendChild(bar);
+      flowRoot.appendChild(bodyEl);
+
+      flowBarEl = bar;
+      flowBodyEl = bodyEl;
+      flowPageSelectEl = $('#pdf-flow-page', bar);
+      flowPrevBtn = $('#pdf-flow-prev', bar);
+      flowNextBtn = $('#pdf-flow-next', bar);
+      flowTransPageBtn = $('#pdf-flow-trans-page', bar);
+
+      pages.forEach((pg, idx) => {
+        const pNum = pg.page || (idx + 1);
+        if (flowPageSelectEl) {
+          const opt = document.createElement('option');
+          opt.value = String(pNum);
+          opt.textContent = '第 ' + pNum + ' / ' + pages.length + ' 页';
+          flowPageSelectEl.appendChild(opt);
+        }
+
+        const sectionEl = document.createElement('section');
+        sectionEl.className = 'pdf-flow-page';
+        sectionEl.dataset.page = String(pNum);
+
+        const headEl = document.createElement('div');
+        headEl.className = 'pdf-flow-page-head';
+
+        const titleEl = document.createElement('div');
+        titleEl.className = 'pdf-flow-page-title';
+        const labelSpan = document.createElement('span');
+        labelSpan.textContent = '第 ' + pNum + ' 页';
+        const statusEl = document.createElement('span');
+        statusEl.className = 'pdf-page-status';
+        titleEl.appendChild(labelSpan);
+        titleEl.appendChild(statusEl);
+
+        const actionsEl = document.createElement('div');
+        actionsEl.className = 'pdf-flow-page-actions';
+        const pageTransBtn = document.createElement('button');
+        pageTransBtn.type = 'button';
+        pageTransBtn.className = 'btn btn-mini btn-primary pdf-page-trans-btn';
+        pageTransBtn.textContent = '翻译本页';
+        const pageReadBtn = document.createElement('button');
+        pageReadBtn.type = 'button';
+        pageReadBtn.className = 'btn btn-mini pdf-page-read-btn';
+        pageReadBtn.textContent = '🔊 朗读本页';
+        actionsEl.appendChild(pageTransBtn);
+        actionsEl.appendChild(pageReadBtn);
+
+        headEl.appendChild(titleEl);
+        headEl.appendChild(actionsEl);
+        sectionEl.appendChild(headEl);
+
+        const rec = {
+          page: pNum,
+          sectionEl,
+          statusEl,
+          transBtn: pageTransBtn,
+          translating: false,
+          blocks: []
+        };
+
+        pageTransBtn.addEventListener('click', () => translateFlowPage(pNum));
+        pageReadBtn.addEventListener('click', () => readFlowPage(pNum));
+
+        (pg.blocks || []).forEach((b) => {
+          const text = String(b.text || '').replace(/\s+/g, ' ').trim();
+          if (!text) return;
+          const blockEl = document.createElement('div');
+          blockEl.className = 'pdf-flow-block';
+          blockEl.dataset.blockId = b.id || '';
+
+          const srcEl = document.createElement(b.kind === 'heading' ? 'h3' : 'p');
+          srcEl.className = 'pdf-flow-src';
+          const srcTextEl = document.createElement('span');
+          srcTextEl.className = 'pdf-flow-src-text';
+          srcTextEl.textContent = text;
+          const blkTransBtn = document.createElement('button');
+          blkTransBtn.type = 'button';
+          blkTransBtn.className = 'pdf-block-trans-btn';
+          blkTransBtn.title = '翻译本段';
+          blkTransBtn.setAttribute('aria-label', '翻译本段');
+          blkTransBtn.textContent = '译';
+          const blkTtsBtn = makeTtsButton(() => text, srcEl);
+
+          srcEl.appendChild(srcTextEl);
+          srcEl.appendChild(blkTransBtn);
+          srcEl.appendChild(blkTtsBtn);
+
+          const transWrap = document.createElement('div');
+          transWrap.className = 'pdf-flow-trans';
+
+          blockEl.appendChild(srcEl);
+          blockEl.appendChild(transWrap);
+          sectionEl.appendChild(blockEl);
+
+          const blkRec = {
+            id: b.id || '',
+            page: pNum,
+            kind: b.kind || 'paragraph',
+            text,
+            blockEl,
+            srcEl,
+            transBtn: blkTransBtn,
+            transWrap,
+            pageRec: rec,
+            translating: false,
+            translated: '',
+            hasTrans: false,
+            sentActive: false,
+            sentMap: new Map(),
+            sentLines: []
+          };
+
+          blkTransBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            flowCurrentPage = pNum;
+            syncFlowPageNav();
+            translateFlowBlock(blkRec);
+          });
+
+          rec.blocks.push(blkRec);
+          renderBlockTranslation(blkRec);
+        });
+
+        updatePageStatus(rec);
+        pageRecs.push(rec);
+        innerEl.appendChild(sectionEl);
+      });
+
+      flowCurrentPage = 1;
+      syncFlowPageNav();
+      syncFlowGranButtons();
+      syncFlowViewClass();
+
+      if (flowPrevBtn) flowPrevBtn.addEventListener('click', () => goToFlowPage(flowCurrentPage - 1));
+      if (flowNextBtn) flowNextBtn.addEventListener('click', () => goToFlowPage(flowCurrentPage + 1));
+      if (flowPageSelectEl) {
+        flowPageSelectEl.addEventListener('change', () => goToFlowPage(flowPageSelectEl.value));
+      }
+      if (flowTransPageBtn) {
+        flowTransPageBtn.addEventListener('click', () => translateFlowPage(flowCurrentPage));
+      }
+      $$('.pdf-flow-gran button', bar).forEach((b) => {
+        b.addEventListener('click', () => setFlowGran(b.dataset.gran));
+      });
+      $$('.pdf-flow-view button', bar).forEach((b) => {
+        b.addEventListener('click', () => setFlowView(b.dataset.view));
+      });
+    }
+
+    async function ensureFlowLoaded() {
+      if (flowLoaded || flowLoading) return;
+      flowLoading = true;
+      if (flowRoot) {
+        flowRoot.innerHTML = '<div class="pdf-flow-loading">正在抽取 PDF 段落结构…</div>';
+      }
+      try {
+        let data = null;
+        const cached = pdfPagesCache.get(filePath);
+        if (cached && Date.now() - cached.at < PDF_TEXT_TTL) data = cached.data;
+        if (!data) {
+          if (window.FolioPdfLayout && typeof window.FolioPdfLayout.extractPageBlocks === 'function') {
+            try {
+              data = await extractPdfPagesLocal(filePath);
+            } catch (_) {
+              data = null;
+            }
+          }
+          if (!data) {
+            data = await api('/api/pdf-pages', { path: filePath });
+          }
+          pdfPagesCache.set(filePath, { data: data, at: Date.now() });
+        }
+        if (!alive()) return;
+        if (data.lang) state.docLang = data.lang;
+        else if (data.sample) detectDocLanguage(data.sample, filePath);
+        flowLoaded = true;
+        renderFlowPages(data);
+      } catch (e) {
+        if (!alive()) return;
+        flowLoading = false;
+        if (e && e.status === 409) {
+          toast('PDF 流式阅读需要先安装 PDF 引擎，正在打开设置…', 'warn');
+          openTranslateSettings(true);
+          toggleFlowMode(false);
+        } else {
+          if (flowRoot) {
+            flowRoot.innerHTML = '<div class="pdf-flow-loading">PDF 段落抽取失败：' + escapeHtml((e && e.message) || '未知错误') + '</div>';
+          }
+          toast('PDF 段落抽取失败：' + ((e && e.message) || '未知错误'), 'err');
+        }
+        return;
+      }
+      flowLoading = false;
+    }
+
+    function toggleFlowMode(forceState) {
+      const next = forceState === undefined ? !flowActive : !!forceState;
+      if (next === flowActive) return;
+      if (tts.mode !== 'idle') stopTts();
+      flowActive = next;
+      if (frames) frames.hidden = flowActive;
+      if (flowRoot) flowRoot.hidden = !flowActive;
+      if (flowToggleBtn) {
+        flowToggleBtn.classList.toggle('active', flowActive);
+        flowToggleBtn.textContent = flowActive ? '原版 PDF' : '流式阅读';
+      }
+      syncTopBilingualButton();
+      if (flowActive) ensureFlowLoaded();
+    }
+
+    if (flowToggleBtn) flowToggleBtn.addEventListener('click', () => toggleFlowMode());
+
+    state.pdfFlow = {
+      get active() { return flowActive; },
+      get view() { return flowView; },
+      get gran() { return flowGran; },
+      currentPage: () => flowCurrentPage,
+      toggle: toggleFlowMode,
+      setView: setFlowView,
+      cycleView: () => {
+        const next = flowView === 'src' ? 'dual' : flowView === 'dual' ? 'zh' : 'src';
+        setFlowView(next);
+      },
+      setGran: setFlowGran,
+      goToPage: goToFlowPage,
+      translatePage: translateFlowPage,
+      translateBlock: translateFlowBlock,
+      clearTranslations: clearFlowTranslations,
+      consumePendingPage: () => {
+        const p = flowPendingReadPage;
+        flowPendingReadPage = null;
+        return p;
+      },
+      collectSegments: collectFlowSegments
+    };
+
     state.onPdfZoomChanged = (z) => {
       if (!alive()) return;
       if (zoomValEl) zoomValEl.textContent = z + '%';
+      if (flowRoot && flowRoot.style && typeof flowRoot.style.setProperty === 'function') {
+        flowRoot.style.setProperty('--pdf-flow-scale', String(z / 100));
+      }
       setMode(currentMode);
     };
 
@@ -1773,7 +2616,10 @@
         .catch(() => { /* 查不到状态不影响阅读 */ });
     }
 
-    state.onPdfConfigChanged = refreshPdfState;
+    state.onPdfConfigChanged = () => {
+      refreshPdfState();
+      clearFlowTranslations();
+    };
     refreshPdfState();
   }
 
@@ -2794,6 +3640,23 @@
     return lines;
   }
 
+  function setTranslatedNodeText(el, zh) {
+    const text = String(zh || '');
+    const clean = ttsClean(text);
+    const hasBtn = !!el.querySelector(':scope > .tts-block-btn');
+    if (el.dataset.transText === text && (!clean || hasBtn)) return;
+    el.dataset.transText = text;
+    el.textContent = text;
+    if (clean) {
+      el.appendChild(
+        makeTtsButton(() => readableTranslationText(el), el, {
+          title: '朗读这一段译文',
+          lang: () => targetLang()
+        })
+      );
+    }
+  }
+
   /** 收集这一页所有翻译单元：多句段落拆成逐句，单句/标题保持整块 */
   function collectUnits() {
     const units = [];
@@ -2816,7 +3679,7 @@
               text: line.text,
               zh: '',
               fill: (zh) => {
-                line.zhEl.textContent = zh;
+                setTranslatedNodeText(line.zhEl, zh);
                 line.zhEl.classList.add('filled');
                 // 「仅译文」模式只隐藏已经有译文的英文行：
                 // 翻译失败/还没返回的句子仍显示原文，不会变成空白
@@ -2851,7 +3714,7 @@
             else el.parentNode.insertBefore(node, el.nextSibling);
             el.classList.add('has-trans');
           }
-          node.textContent = zh;
+          setTranslatedNodeText(node, zh);
         }
       });
     });
@@ -3186,7 +4049,11 @@
     $('#btn-bilingual').addEventListener('click', () => {
       if (!state.translatable) {
         if (extOf(state.currentFile || '') === 'pdf') {
-          toast('PDF 请用页面上的「双语翻译」按钮');
+          if (state.pdfFlow && state.pdfFlow.active) {
+            state.pdfFlow.cycleView();
+          } else {
+            toast('PDF 可点击「流式阅读」进行逐页/逐段翻译，或点「双语翻译」生成原版双语 PDF');
+          }
         } else {
           toast('当前文件不支持正文双语');
         }
@@ -3262,7 +4129,10 @@
     const node = range.startContainer;
     const el = node.parentElement;
     if (!el || !el.closest('#content')) return null;
-    if (el.closest('pre, code, .code-block, .pdf-wrap, .trans-block, .bi-zh, .doc-meta, .sheet-body, .img-error')) {
+    if (el.closest('pre, code, .code-block, .trans-block, .bi-zh, .doc-meta, .sheet-body, .img-error')) {
+      return null;
+    }
+    if (el.closest('.pdf-wrap') && !el.closest('.pdf-flow-src-text, .bi-en')) {
       return null;
     }
 
@@ -3466,6 +4336,7 @@
 
   // PDF 朗读每次都会重新抽取全文；长 PDF 首句要等很久。按路径缓存 30 分钟。
   const pdfTextCache = new Map();
+  const pdfPagesCache = new Map();
   const PDF_TEXT_TTL = 30 * 60 * 1000;
 
   function ttsClean(s) {
@@ -3605,7 +4476,7 @@
     return chunks;
   }
 
-  function prefetchTtsUrl(text) {
+  function prefetchTtsUrl(text, langHint) {
     const q = ttsClean(text);
     if (!q || q.length > 1200) return;
     if (prefetchAbort) {
@@ -3613,11 +4484,12 @@
       prefetchAbort = null;
     }
     try {
+      const lang = langHint || state.docLang || '';
       const u = buildUrl('/api/tts', {
         text: q,
-        voice: ttsVoiceFor(q),
+        voice: ttsVoiceFor(q, lang),
         rate: ttsRatePercent(),
-        lang: state.docLang || ''
+        lang: lang
       }).toString();
       const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
       prefetchAbort = ctrl;
@@ -3631,12 +4503,14 @@
     }
   }
 
-  function ttsVoiceFor(text) {
+  function ttsVoiceFor(text, langHint) {
     const s = String(text || '');
+    const hint = langHint || state.docLang || '';
     if (hasKana(s)) return VOICE_BY_LANG.ja;
     if (hasHangul(s)) return VOICE_BY_LANG.ko;
     if (hasHan(s)) {
-      if (state.docLang && /^zh-TW/i.test(state.docLang)) return VOICE_BY_LANG['zh-TW'];
+      if (/^ja\b/i.test(hint)) return VOICE_BY_LANG.ja;
+      if (/^zh-TW/i.test(hint)) return VOICE_BY_LANG['zh-TW'];
       return ttsCfg.voiceZh || VOICE_BY_LANG['zh-CN'];
     }
     if (hasArabic(s)) return VOICE_BY_LANG.ar;
@@ -3644,15 +4518,20 @@
     if (hasThai(s)) return VOICE_BY_LANG.th;
     if (hasCyrillic(s)) return VOICE_BY_LANG.ru;
 
-    const lang = state.docLang || 'en';
+    const rawBase = hint.toLowerCase().split('-')[0];
+    const lang = LATIN_TTS_LANGS.has(rawBase) ? rawBase : 'en';
     if (lang === 'en') return ttsCfg.voiceEn || VOICE_BY_LANG.en;
-    return VOICE_BY_LANG[lang] || VOICE_BY_LANG.en;
+    return VOICE_BY_LANG[lang] || ttsCfg.voiceEn || VOICE_BY_LANG.en;
   }
 
-  function browserLangFor(text) {
+  function browserLangFor(text, langHint) {
+    const hint = langHint || state.docLang || '';
     if (hasKana(text)) return 'ja-JP';
     if (hasHangul(text)) return 'ko-KR';
-    if (hasHan(text)) return state.docLang && /^zh-TW/i.test(state.docLang) ? 'zh-TW' : 'zh-CN';
+    if (hasHan(text)) {
+      if (/^ja\b/i.test(hint)) return 'ja-JP';
+      return /^zh-TW/i.test(hint) ? 'zh-TW' : 'zh-CN';
+    }
     if (hasArabic(text)) return 'ar-SA';
     if (hasDevanagari(text)) return 'hi-IN';
     if (hasThai(text)) return 'th-TH';
@@ -3670,7 +4549,7 @@
       vi: 'vi-VN',
       id: 'id-ID'
     };
-    return map[state.docLang] || 'en-US';
+    return map[hint.toLowerCase().split('-')[0]] || 'en-US';
   }
 
   function ttsRatePercent() {
@@ -3726,6 +4605,14 @@
     return ttsClean(clone.textContent);
   }
 
+  function readableTranslationText(el) {
+    if (!el) return '';
+    if (el.dataset && el.dataset.transText) return ttsClean(el.dataset.transText);
+    const clone = el.cloneNode(true);
+    $$('.tts-block-btn', clone).forEach((n) => n.remove());
+    return ttsClean(clone.textContent);
+  }
+
   function speakWithBrowser(text, opts) {
     return new Promise((resolve) => {
       if (!window.speechSynthesis || typeof SpeechSynthesisUtterance === 'undefined') {
@@ -3733,7 +4620,7 @@
         return;
       }
       const u = new SpeechSynthesisUtterance(text);
-      u.lang = browserLangFor(text);
+      u.lang = browserLangFor(text, opts && opts.lang);
       u.rate = (opts && opts.rateMultiplier) || tts.rate;
       const voices = window.speechSynthesis.getVoices() || [];
       const base = u.lang.split('-')[0].toLowerCase();
@@ -4163,7 +5050,8 @@
   function playSpeech(text, opts) {
     const o = opts || {};
     const seq = o.seq;
-    const voice = o.voice || ttsVoiceFor(text);
+    const langHint = o.lang || state.docLang || '';
+    const voice = o.voice || ttsVoiceFor(text, langHint);
     const rate = o.rate != null ? o.rate : ttsRatePercent();
     const onStart = typeof o.onStart === 'function' ? o.onStart : null;
     return new Promise((resolve) => {
@@ -4198,7 +5086,7 @@
         }
         // 音频接口失败后不要继续拿这个 Audio 当播放器
         tts.audio = null;
-        speakWithBrowser(text, { rateMultiplier: tts.rate, onStart: fireStart }).then((r) => done(r.how));
+        speakWithBrowser(text, { rateMultiplier: tts.rate, lang: langHint, onStart: fireStart }).then((r) => done(r.how));
       };
 
       let url;
@@ -4207,7 +5095,7 @@
           text: text,
           voice: voice,
           rate: rate,
-          lang: state.docLang || ''
+          lang: langHint
         }).toString();
       } catch (_) {
         fallback();
@@ -4279,17 +5167,19 @@
     });
   }
 
-  function makeTtsButton(getText, el) {
+  function makeTtsButton(getText, el, opts) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'tts-block-btn';
-    btn.title = '朗读这一段';
-    btn.setAttribute('aria-label', '朗读这一段');
+    const label = (opts && opts.title) || '朗读这一段';
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
     btn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
       const text = typeof getText === 'function' ? getText() : getText;
-      if (text) speakOne(text, el);
+      const lang = opts && typeof opts.lang === 'function' ? opts.lang() : ((opts && opts.lang) || '');
+      if (text) speakOne(text, el, lang ? { lang: lang } : undefined);
     });
     return btn;
   }
@@ -4307,9 +5197,10 @@
   }
 
   /** 只读一个单词或一段话，不打开播放栏；长段落自动分块、首块开始后预取下一块 */
-  async function speakOne(text, el) {
+  async function speakOne(text, el, opts) {
     const q = ttsClean(text);
     if (!q) return;
+    const langHint = (opts && opts.lang) || '';
     const triggerAt = performance.now();
     const chunks = splitTtsChunks(q);
     if (!chunks.length) return;
@@ -4327,7 +5218,7 @@
       textLength: q.length,
       chunks: chunks.length,
       firstChunkLength: chunks[0].length,
-      voice: ttsVoiceFor(chunks[0]),
+      voice: ttsVoiceFor(chunks[0], langHint),
       triggerAt: triggerAt,
       playingAt: 0,
       latencyMs: null,
@@ -4343,6 +5234,7 @@
       const nextChunk = chunks[k + 1];
       const r = await playSpeech(chunks[k], {
         seq: seq,
+        lang: langHint,
         onStart: (how) => {
           if (seq !== tts.seq) return;
           if (k === 0 && tts.lastMetric && !tts.lastMetric.playingAt) {
@@ -4351,7 +5243,7 @@
             tts.lastMetric.latencyMs = Math.round((now - tts.lastMetric.triggerAt) * 100) / 100;
             tts.lastMetric.how = how;
           }
-          if (nextChunk) prefetchTtsUrl(nextChunk);
+          if (nextChunk) prefetchTtsUrl(nextChunk, langHint);
         }
       });
       if (seq !== tts.seq) return;
@@ -4381,11 +5273,42 @@
     const pushSentence = (raw, extra) => {
       const maxLen = segs.length === 0 ? 160 : 800;
       splitLongPiece(raw, maxLen).forEach((piece) => {
-        if (/[A-Za-z一-龥]/.test(piece)) segs.push(Object.assign({ text: piece }, extra || {}));
+        if (/\p{L}/u.test(piece)) segs.push(Object.assign({ text: piece }, extra || {}));
       });
     };
 
     if (extOf(file) === 'pdf') {
+      if (state.pdfFlow && state.pdfFlow.active) {
+        const onlyPage = state.pdfFlow.consumePendingPage ? state.pdfFlow.consumePendingPage() : null;
+        return state.pdfFlow.collectSegments(onlyPage);
+      }
+      let pagesData = null;
+      const cachedPages = pdfPagesCache.get(file);
+      if (cachedPages && Date.now() - cachedPages.at < PDF_TEXT_TTL) {
+        pagesData = cachedPages.data;
+      } else if (window.FolioPdfLayout && typeof window.FolioPdfLayout.extractPageBlocks === 'function') {
+        try {
+          pagesData = await extractPdfPagesLocal(file);
+          if (pagesData) pdfPagesCache.set(file, { data: pagesData, at: Date.now() });
+        } catch (_) {
+          pagesData = null;
+        }
+      }
+      if (pagesData && Array.isArray(pagesData.pages)) {
+        if (pagesData.lang) state.docLang = pagesData.lang;
+        else if (pagesData.sample) detectDocLanguage(pagesData.sample, file);
+        pagesData.pages.forEach((pg, i) => {
+          const pNum = pg.page || (i + 1);
+          (pg.blocks || []).forEach((b) => {
+            const text = String(b.text || '').replace(/\s+/g, ' ').trim();
+            if (!text) return;
+            splitSentences(text).forEach((s) => {
+              pushSentence(s.text, { page: pNum });
+            });
+          });
+        });
+        return segs;
+      }
       let data = null;
       const cached = pdfTextCache.get(file);
       if (cached && Date.now() - cached.at < PDF_TEXT_TTL) data = cached.data;
@@ -4407,6 +5330,8 @@
       return segs;
     }
 
+    const zhOnly = bi.mode === 'zh';
+    const tgtLang = targetLang();
     const sel = '#content h1, #content h2, #content h3, #content h4, #content p, #content li, #content figcaption';
     $$(sel).forEach((el) => {
       if (el.closest('.trans-block, .bi-zh, .doc-meta, .code-block, .video-embed, .pdf-wrap, .sheet-tabs, .img-error')) return;
@@ -4415,10 +5340,36 @@
 
       if (el.classList.contains('bi-lines-host')) {
         $$('.bi-en', el).forEach((en) => {
-          const t = ttsClean(en.textContent);
+          if (zhOnly) {
+            const sib = en.nextElementSibling || en.nextSibling;
+            const zhEl = sib && sib.classList && sib.classList.contains('bi-zh') ? sib : null;
+            const zhText = readableTranslationText(zhEl);
+            if (zhText) {
+              pushSentence(zhText, { el: zhEl, lang: tgtLang });
+              return;
+            }
+          }
+          const t = readableText(en);
           if (t) pushSentence(t, { el: en });
         });
         return;
+      }
+
+      if (zhOnly && el.classList.contains('has-trans')) {
+        let transEl = null;
+        if (el.classList.contains('trans-host')) {
+          transEl = el.querySelector(':scope > .trans-block');
+        } else {
+          const sib = el.nextElementSibling || el.nextSibling;
+          if (sib && sib.classList && sib.classList.contains('trans-block')) transEl = sib;
+        }
+        const transText = readableTranslationText(transEl);
+        if (transText) {
+          splitSentences(transText).forEach((s) => {
+            pushSentence(s.text, { el: transEl, lang: tgtLang });
+          });
+          return;
+        }
       }
 
       const text = readableText(el);
@@ -4465,7 +5416,7 @@
       textLength: seg.text.length,
       chunks: tts.segments.length,
       firstChunkLength: seg.text.length,
-      voice: ttsVoiceFor(seg.text),
+      voice: ttsVoiceFor(seg.text, seg.lang),
       triggerAt: triggerAt,
       playingAt: 0,
       latencyMs: null,
@@ -4478,6 +5429,7 @@
     playSpeech(seg.text, {
       seq: seq,
       rate: ttsRatePercent(),
+      lang: seg.lang || '',
       onStart: (how) => {
         if (seq !== tts.seq) return;
         if (tts.lastMetric && !tts.lastMetric.playingAt) {
@@ -4487,7 +5439,7 @@
           tts.lastMetric.how = how;
         }
         // 首句开始播放后再预取下一句，避免抢占首句合成带宽
-        if (next) prefetchTtsUrl(next.text);
+        if (next) prefetchTtsUrl(next.text, next.lang);
       }
     }).then((r) => {
       if (seq !== tts.seq) return;
@@ -5096,7 +6048,7 @@
     let node = walker.nextNode();
     while (node && ranges.length < 2000) {
       const pe = node.parentElement;
-      if (pe && pe.closest('.bi-zh, .trans-block, .doc-meta, .tts-block-btn, .code-copy')) {
+      if (pe && pe.closest('.bi-zh, .trans-block, .doc-meta, .tts-block-btn, .code-copy, .pdf-bar, .pdf-flow-bar, .pdf-flow-page-head, .pdf-progress, .pdf-log, .pdf-block-trans-btn')) {
         node = walker.nextNode();
         continue;
       }
@@ -5342,6 +6294,7 @@
     document.body.classList.remove('pdf-view');
     state.onPdfZoomChanged = null;
     state.onPdfConfigChanged = null;
+    state.pdfFlow = null;
     state.currentFile = '';
     const crumb = $('#crumb');
     if (crumb) {
@@ -5370,6 +6323,7 @@
       setMode: function (m) { setBilingualMode(m); },
       translate: function () { return translateCurrent(); }
     },
+    pdfFlow: function () { return state.pdfFlow; },
     openTranslateSettings: openTranslateSettings,
     stepFont: stepFont,
     stepPdfZoom: stepPdfZoom,

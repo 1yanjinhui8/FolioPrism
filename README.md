@@ -33,6 +33,7 @@
 - **Multi-Format Rendering**
   - **Markdown (`.md`, `.markdown`)**: GitHub-flavored rendering (`marked`), syntax-highlighted code blocks with one-click copy (`highlight.js`), auto-generated table of contents, and clickable relative links between local files.
   - **PDF (`.pdf`)**: Built-in PDF viewer with layout-preserving bilingual translation powered by [PDFMathTranslate](https://github.com/Byaidu/PDFMathTranslate) (`pdf2zh`), preserving the page layout, including formulas, charts, and tables where possible. Independent iframes for **Original / Dual / Mono** modes preserve your scroll position when switching views.
+  - **PDF Flow Reader**: toggle the PDF toolbar to a structured, page-by-page reading view that works **without `pdf2zh`**. Text is extracted locally with **PDF.js** (`src/shared/pdf_layout.js` reconstructs multi-column reading order, drop caps and hyphenation). Translate page-by-page or paragraph-by-paragraph (paragraph or sentence granularity), switch **Original / Dual / Translation-only**, and read each paragraph, each sentence or a whole page aloud with a voice matched to the target language.
   - **Office & Data**: `.docx` rendering (`mammoth`); multi-sheet `.xlsx` / `.xls` / `.csv` tables (`SheetJS`), including WPS embedded cell images (`=DISPIMG(...)`) and standard Excel floating images anchored to their cells; and sanitized `.html` / `.htm`. (`.pptx` is recognized for download/external launch rather than inline preview.)
   - **Code, Configs & Special Files**: 45+ programming and config formats, plus dotfiles (`.gitignore`, `.env`, `.env.*`, `.editorconfig`, `.npmrc`, etc.) and extensionless project files (`Makefile`, `Dockerfile`, `LICENSE`, `README`, `CHANGELOG`), with automatic encoding detection (`UTF-8`, `UTF-8 BOM`, `UTF-16 LE/BE`, `GBK`, `Latin1`, up to 32 MB) and a unified format registry (`src/shared/formats.js`) shared between the native file dialog, HTTP server, and renderer.
 
@@ -53,6 +54,7 @@
 
 - **Neural Text-to-Speech (TTS)**
   - Paragraph-level and full-article/page-by-page PDF narration via `edge-tts` (with `0.7×–1.3×` speed control and language-aware neural voice selection), automatically falling back to the browser's `Web Speech API` when offline or unconfigured.
+  - **Translated-text narration**: every translated paragraph and sentence gets its own read-aloud button, and the full-article reader reads the translation when you are in Translation-only mode. Voices are chosen from the target language, not the source document.
   - **Streaming playback**: a persistent Python worker keeps pre-warmed WebSocket connections to the Edge endpoint, and the server streams MP3 frames over HTTP as they arrive. The browser decodes and schedules them with the Web Audio API, so speech starts before the whole clip is synthesized. Long paragraphs are split into a short first chunk (fast start) plus ≤800-character follow-ups, so text over 1,200 characters no longer hits the request limit.
 
 <p align="center"><img src="assets/tts.png" alt="Neural TTS with sentence highlighting" width="920"></p>
@@ -118,14 +120,15 @@ Outputs a standalone portable folder at `dist/FolioPrism-win32-x64/`. Copy the f
 ### Tests
 
 ```bash
-npm test                # unit tests: TTS streaming/chunking, text/code rendering, unified format registry & browse/read boundaries
+npm test                # unit tests (offline in pure Node.js after npm install): TTS, rendering, formats & browse/read boundaries
+npm run verify          # end-to-end local HTTP server check (/api/health, static & /vendor/* assets, browse/read/asset)
 npm run test:open       # Electron CDP smoke test for opening multi-encoding text, code, dotfiles, extensionless, audio & Web File API
 npm run test:e2e        # real browser + real Edge TTS latency check (needs network & Chrome/Edge)
 npm run test:packaged   # smoke-test the built dist/ exe (run npm run dist first)
 npm run verify:dist     # release gate check: version sync, app.asar SHA256 parity, filter coverage & SHA256SUMS
 ```
 
-`npm test` is self-contained. `test:e2e` drives a real Chromium over CDP and asserts that an uncached paragraph starts playing in under 3 seconds. `test:packaged` launches the packaged `FolioPrism.exe` and re-checks streaming, long-paragraph chunking and cache replay inside the shipped asar; it exits 0 with a skip notice when `dist/` is absent.
+Execution order & dependencies: run `npm install` first; its `postinstall` hook automatically runs `npm run setup` (`node scripts/prepare-vendor.js`) to copy browser libraries from `node_modules` into `src/renderer/vendor/` (and `pretest`, `preverify`, and `predist` also run `prepare-vendor.js` automatically before `npm test`, `npm run verify`, and `npm run dist`, or you can invoke `npm run setup` manually). After `npm install`, `npm test` runs offline in pure Node.js without loading Electron—it reads `xlsx` from `src/renderer/vendor/` when present and falls back to `node_modules/xlsx` otherwise. `npm run verify` requires `src/renderer/vendor/` to be prepared (handled automatically by `preverify`). `test:e2e` drives a real Chromium over CDP and asserts that an uncached paragraph starts playing in under 3 seconds. `test:packaged` launches the packaged `FolioPrism.exe` and re-checks streaming, long-paragraph chunking and cache replay inside the shipped asar; it exits 0 with a skip notice when `dist/` is absent.
 
 ### Verification Script
 
@@ -152,6 +155,7 @@ src/
   server/index.js   Zero-dependency HTTP server: file browsing, smart encoding, range streaming, auth
   translator/index.js  Text/PDF translation, hover dictionary, Edge TTS, cache pruning, uv installer
   shared/formats.js Shared UMD format registry (extensions, dotfiles, extensionless names, dialog filters)
+  shared/pdf_layout.js  UMD PDF page-layout reconstruction for the flow reader (PDF.js text items → ordered blocks)
   renderer/
     index.html      App shell & translation/TTS/find UI
     app.js          Renderers (Markdown/HTML/DOCX/XLSX/PDF/Media), bilingual engine, TTS, Lightbox
@@ -220,6 +224,7 @@ Released under the [MIT License](LICENSE). You are free to use, modify, distribu
 - **多格式文档渲染**
   - **Markdown（`.md` / `.markdown`）**：支持 GFM 排版（`marked`）、代码语法高亮与一键复制（`highlight.js`）、自动生成左侧大纲目录，以及文档间相对路径跳转。
   - **PDF（`.pdf`）**：内置阅读器并集成开源项目 [PDFMathTranslate](https://github.com/Byaidu/PDFMathTranslate)（`pdf2zh`），生成尽量保留原版排版的双语 / 纯译文 PDF，公式、图表、表格尽量留在原位；**原文 / 双语 / 译文**各自独立使用 `<iframe>`，切换视图不会跳回首页，刷新后也能接回后台翻译进度。
+  - **PDF 流式阅读**：PDF 工具栏可切到按页排版的流式阅读视图，**无需安装 `pdf2zh`** 即可使用。正文由本地 **PDF.js** 抽取，`src/shared/pdf_layout.js` 负责还原多栏阅读顺序、首字下沉与断词；支持逐页翻译 / 逐段翻译（逐段或逐句粒度）、**原文 / 双语 / 仅译文** 三态切换，并可逐段、逐句或整页朗读，音色按目标语言自动匹配。
   - **Office 与网页**：支持 `.docx` 解析（`mammoth`）、多工作表 `.xlsx` / `.xls` / `.csv` 表格预览（`SheetJS`，含 WPS 嵌入式单元格图片 `=DISPIMG(...)` 与标准 Excel 浮动锚点图片）以及消毒后的 `.html` / `.htm`。（`.pptx` 识别后提供下载与路径复制卡片，不做内联渲染。）
   - **代码、配置与特殊文件**：通过前后端共享的统一格式注册表（`src/shared/formats.js`）支持 45+ 种编程语言与配置文件、常见点文件（`.gitignore`、`.env`、`.env.*`、`.editorconfig`、`.npmrc` 等）以及无扩展名工程文件（`Makefile`、`Dockerfile`、`LICENSE`、`README`、`CHANGELOG`），单文件上限 32 MB，自动识别 `UTF-8`、`UTF-8 BOM`、`UTF-16 LE/BE`、`GBK`、`Latin1` 编码，彻底对齐原生文件选择框筛选器与渲染器。
 
@@ -240,6 +245,7 @@ Released under the [MIT License](LICENSE). You are free to use, modify, distribu
 
 - **神经语音朗读（TTS）**
   - 集成 `edge-tts` 神经语音合成，支持按段落点读、整篇连续朗读及 PDF 按页抽取朗读，支持 `0.7×–1.3×` 语速调节与按语种自动匹配母语音色；未安装语音引擎或离线时自动退回浏览器自带 `Web Speech API` 朗读。
+  - **译文朗读**：每个译文段落与译文句子都带独立朗读按钮；整篇朗读在「仅译文」模式下直接读译文。音色按**目标语言**选择，而不是跟随原文。
   - **流式朗读**：常驻 Python 工作进程维护预热的 Edge WebSocket 连接，服务端收到 MP3 数据即通过 HTTP 边收边传，浏览器用 Web Audio 逐块解码调度，整段合成完之前就能出声。长段落会拆成「首块较短 + 后续 ≤800 字」多块，超过 1200 字也不会再因长度限制报错。
 
 <p align="center"><img src="assets/tts.png" alt="神经语音朗读与句子高亮" width="920"></p>
@@ -305,14 +311,15 @@ npm run dist
 ### 测试
 
 ```bash
-npm test                # 单元测试：流式合成、分块、文本渲染、统一格式注册表与目录/读取边界
+npm test                # 单元测试（npm install 后纯 Node.js 离线运行）：流式合成、分块、文本渲染、统一格式注册表与目录/读取边界
+npm run verify          # 本地服务端到端验收（/api/health、静态与 /vendor/* 资源、browse/read/asset）
 npm run test:open       # Electron CDP 文件打开冒烟测试（多编码文本、代码、点文件、无扩展名、音频、Web 本地文件）
 npm run test:e2e        # 真实浏览器 + 真实 Edge TTS 延迟实测（需联网与 Chrome/Edge）
 npm run test:packaged   # 对 dist 产物做冒烟测试（先 npm run dist）
 npm run verify:dist     # 发布产物门禁校验（版本同步、app.asar 哈希一致性、筛选器全覆盖与 SHA256SUMS）
 ```
 
-`npm test` 不依赖网络。`test:e2e` 通过 CDP 驱动真实 Chromium，断言未缓存段落从点击到出声小于 3 秒。`test:packaged` 直接启动打包后的 `FolioPrism.exe`，在 asar 内部复查流式播放、长段落分块与缓存复播；`dist/` 不存在时打印跳过说明并以 0 退出。
+执行顺序与依赖说明：先执行 `npm install` 安装依赖，`postinstall` 钩子会自动执行 `npm run setup`（`node scripts/prepare-vendor.js`），将浏览器端库从 `node_modules` 复制到 `src/renderer/vendor/`（此外 `pretest`、`preverify` 与 `predist` 也会在执行 `npm test`、`npm run verify` 和 `npm run dist` 前自动运行 `prepare-vendor.js`，也可随时手动执行 `npm run setup`）。完成 `npm install` 后即可离线运行 `npm test`：单元测试在纯 Node.js 下执行、不触发 Electron 加载，且 `xlsx` 会优先读取 `src/renderer/vendor/`，缺失时自动回退到 `node_modules/xlsx`。`npm run verify` 会校验 `/vendor/*` 静态资源，依赖已准备好的 `src/renderer/vendor/`（由 `preverify` 自动保证）。`test:e2e` 通过 CDP 驱动真实 Chromium，断言未缓存段落从点击到出声小于 3 秒。`test:packaged` 直接启动打包后的 `FolioPrism.exe`，在 asar 内部复查流式播放、长段落分块与缓存复播；`dist/` 不存在时打印跳过说明并以 0 退出。
 
 ### 端到端验收脚本
 
@@ -339,6 +346,7 @@ src/
   server/index.js   零依赖本地 HTTP 服务：目录浏览、编码识别、Range 流媒体、鉴权与安全边界
   translator/index.js  文本/PDF 翻译、悬停查词、Edge TTS 合成、缓存清理、uv 一键安装
   shared/formats.js 前后端共享的统一格式注册表（UMD）
+  shared/pdf_layout.js  流式阅读的 PDF 版面重建（PDF.js 文本项 → 按阅读顺序的段落块）
   renderer/
     index.html      前端骨架与翻译/朗读/查找面板
     app.js          多格式渲染、双语引擎、TTS 控制、灯箱与阅读辅助逻辑
