@@ -287,7 +287,7 @@ async function run() {
     await cdp.eval(`window.__reader.openFile(${JSON.stringify(path.join(ROOT_DIR, 'README.md'))})`);
     await sleep(500);
     const readmeStats = await cdp.eval('window.__reader.refreshStats()');
-    assert.equal(readmeStats.imgs, 6, 'README.md should render 6 images');
+    assert.equal(readmeStats.imgs, 19, 'README.md should render 19 images');
     assert.equal(readmeStats.broken, 0, 'README.md should have 0 broken images');
     assert.ok(readmeStats.tocItems > 0 && readmeStats.codeBlocks > 0);
 

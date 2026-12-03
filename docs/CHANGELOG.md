@@ -2,14 +2,39 @@
 
 FolioPrism（棱阅）的版本改动记录。每个版本对应一个 GitHub Release。
 
-## 1.6.1（未发布）
+## 1.7.0（2026-12-03）
 
-降低第三方库耦合导致的连带失效。
+第三方库与外部引擎解耦：把「单个库 / 引擎失败 → 文档打不开或交互全失效」改为「能力探测 → 分级降级 → 局部隔离 → 自动回退」，并保持零 CDN、零构建与 Electron / Web 双端一致。
 
-- 放宽渲染库硬门槛：Markdown 只强依赖 `marked`，HTML 不再强依赖 `highlight.js` / `DOMPurify`，DOCX 只强依赖 `mammoth`。
-- `highlight.js` 缺失时代码块按纯文本渲染；`DOMPurify` 缺失时真正启用已有的 `basicSanitize()` 白名单兜底（此前被入口拦截，属死代码）。
-- 可选库缺失只在打开文档时提示一次，不再阻断 Markdown / HTML / DOCX 的打开，也不再连带禁用双语、朗读、查词与目录。
-- 新增回归测试：`test/text_render_unit.test.js` 覆盖「缺少 highlight.js 时 Markdown 仍可打开」。
+### 渲染与交互
+
+- `highlight.js`、`DOMPurify` 不再硬门控 Markdown / HTML / DOCX 打开；`hljs` 缺失时按纯文本显示代码，`DOMPurify` 缺失或抛错时改用 `basicSanitize()` 白名单消毒。
+- `marked` 缺失或 `parse()` 异常时使用纯 DOM `renderMarkdownFallback()` 语义排版（标题 / 列表 / 代码块 / 分隔线 / 段落），保留目录、双语、朗读与查词。
+- `state.translatable` 改为按真实 DOM 计算；空文档、纯代码文档与 0 译文目标语言文档会自动关闭双语按钮，不再卡在「双语 ✓」。
+- DOCX 解析失败按单文档 `.err-card` 隔离；Excel 提图失败只降级为空图 / 单图占位，不影响表格文字。
+
+### PDF
+
+- 本地 `pdf.js` + `src/shared/pdf_layout.js` 继续承担流式阅读、逐段双语与 PDF 朗读；`loadPdfJs()` 失败会清空缓存 promise 以允许重试，本地失败自动回退 `/api/pdf-pages` 与 `/api/pdf-text`。
+- 后端 `extractPdfText()`、`extractPdfPages()` 与 `engineInfo().toolPython` 统一使用 `findPdf2zhPython()`，支持自定义 `pdf2zhPath` 的同级 Python，不再写死 `%APPDATA%\uv\tools\pdf2zh`。
+
+### 引擎安装
+
+- `POST /api/pdf-engine/install` 与 `startInstall({ target })` 支持 `all` / `pdf2zh` / `edge-tts`；设置弹窗新增独立「安装 / 修复语音引擎」按钮。
+- `pdf2zh` 安装或其依赖修补失败时不再阻断 `edge-tts`；`target=all` 部分失败通过 `meta.partial` 与 `meta.results` 上报，两个状态徽标分别刷新。
+- 组完成标志 `pdf2zhDone` / `edgeTtsDone` 防止后一组中止覆盖已完成组的成功状态。
+
+### PDF 翻译与外部接口
+
+- `PDF2ZH_WRAPPER_SCRIPT` 增加导入保护、BingTranslator API 形状校验与 `[FolioPrism][...]` 标记；包装器不兼容时自动回退原生 `pdf2zh.exe`。
+- 默认 Bing 因鉴权 / 限流失败时自动切换 `-s google` 重试；`buildGoogleFallbackArgs()` 会剥离重复 `-s` / `--service`，失败时给出结构化中文指引。
+- `edge-tts` 私有符号继续保留 Standby WS → Communicate → CLI → `speechSynthesis` 四层降级。
+
+### 测试与文档
+
+- 新增 `test/install_decouple_unit.test.js`（21 项），覆盖安装目标隔离、部分成功、HTTP 路由与设置弹窗状态；`npm test` 共 5 个套件 86 项全部通过。
+- 补充 CDP / 故障注入回归、`README.md` 19 张图片基线，并在 `docs/ARCHITECTURE.md` 记录 `src/shared/pdf_layout.js` 与 `/shared/*` UMD 双端加载。
+- 版本号同步至 `1.7.0`：`package.json`、`package-lock.json`、`installer/FolioPrism.iss`（`AppVersion` / `VersionInfoVersion`）与 `llms.txt`。
 
 ## 未发布 · 仓库结构重构
 

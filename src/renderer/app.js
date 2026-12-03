@@ -60,12 +60,30 @@
   };
 
   function grabLib(name) {
-    if (name === 'marked') return window.marked || null;
-    if (name === 'hljs') return window.hljs || null;
-    if (name === 'mammoth') return window.mammoth || null;
-    if (name === 'XLSX') return window.XLSX || null;
-    if (name === 'dompurify') return window.DOMPurify || null;
-    if (name === 'pdfjs') return window.pdfjsLib || null;
+    if (name === 'marked') {
+      const m = window.marked;
+      return m && (typeof m.parse === 'function' || typeof m === 'function') ? m : null;
+    }
+    if (name === 'hljs') {
+      const h = window.hljs;
+      return h && typeof h.highlightElement === 'function' ? h : null;
+    }
+    if (name === 'mammoth') {
+      const m = window.mammoth;
+      return m && typeof m.convertToHtml === 'function' ? m : null;
+    }
+    if (name === 'XLSX') {
+      const x = window.XLSX;
+      return x && typeof x.read === 'function' ? x : null;
+    }
+    if (name === 'dompurify') {
+      const d = window.DOMPurify;
+      return d && typeof d.sanitize === 'function' ? d : null;
+    }
+    if (name === 'pdfjs') {
+      const p = window.pdfjsLib;
+      return p && typeof p.getDocument === 'function' ? p : null;
+    }
     return null;
   }
 
@@ -74,15 +92,20 @@
   /** 按需加载本地 vendor/pdf.min.mjs，并配置本地 worker 路径 */
   async function loadPdfJs() {
     if (lib.pdfjs) return lib.pdfjs;
-    if (window.pdfjsLib) {
-      lib.pdfjs = window.pdfjsLib;
+    const preloaded = grabLib('pdfjs');
+    if (preloaded) {
+      lib.pdfjs = preloaded;
     } else {
       if (!pdfjsLoadPromise) {
         pdfjsLoadPromise = (async () => {
           try {
             const mod = await import('/vendor/pdf.min.mjs');
-            return mod && (mod.getDocument ? mod : mod.default || null);
+            const cand = mod && (mod.getDocument ? mod : mod.default || null);
+            const resolved = cand && typeof cand.getDocument === 'function' ? cand : null;
+            if (!resolved) pdfjsLoadPromise = null;
+            return resolved;
           } catch (_) {
+            pdfjsLoadPromise = null;
             return null;
           }
         })();
@@ -196,8 +219,10 @@
   function warnOptionalLibsOnce() {
     if (optionalLibWarned) return;
     const missing = [];
-    if (!lib.hljs && !grabLib('hljs')) missing.push('highlight.js');
-    if (!lib.dompurify && !grabLib('dompurify')) missing.push('DOMPurify');
+    const hljs = lib.hljs || (lib.hljs = grabLib('hljs'));
+    const dp = lib.dompurify || (lib.dompurify = grabLib('dompurify'));
+    if (!hljs) missing.push('highlight.js');
+    if (!dp) missing.push('DOMPurify');
     if (!missing.length) return;
     optionalLibWarned = true;
     toast('本地增强库缺失（' + missing.join('、') + '），已自动降级显示；运行 npm run setup 可恢复', 'warn');
@@ -311,17 +336,27 @@
   }
 
   function basicSanitize(html) {
-    const doc = new DOMParser().parseFromString(String(html || ''), 'text/html');
-    const out = document.createElement('div');
-    if (doc.body) copyClean(doc.body, out);
-    return out.innerHTML;
+    const raw = String(html || '');
+    if (typeof DOMParser === 'undefined') {
+      return raw ? '<p>' + escapeHtml(raw) + '</p>' : '';
+    }
+    try {
+      const doc = new DOMParser().parseFromString(raw, 'text/html');
+      const out = document.createElement('div');
+      if (doc && doc.body) copyClean(doc.body, out);
+      return out.innerHTML;
+    } catch (_) {
+      return raw ? '<p>' + escapeHtml(raw) + '</p>' : '';
+    }
   }
 
   function sanitizeHtml(html) {
-    if (!window.DOMPurify || typeof window.DOMPurify.sanitize !== 'function') warnOptionalLibsOnce();
-    if (window.DOMPurify && typeof window.DOMPurify.sanitize === 'function') {
+    const dp = lib.dompurify || (lib.dompurify = grabLib('dompurify'));
+    if (!dp) warnOptionalLibsOnce();
+    if (dp) {
       try {
-        return window.DOMPurify.sanitize(String(html || ''), PURIFY_CFG);
+        const clean = dp.sanitize(String(html || ''), PURIFY_CFG);
+        if (typeof clean === 'string') return clean;
       } catch (_) {
         /* 落到白名单实现 */
       }
@@ -903,7 +938,7 @@
       if (pref === 'dual' || pref === 'zh') {
         // 翻译跳过判断依赖语言，检测是异步的，这里先用本地判断兜底
         if (!state.docLang) state.docLang = guessDocLang($('#content').textContent.slice(0, 2000));
-        setBilingualMode(pref);
+        setBilingualMode(pref, { autoResume: true });
       }
     }
     return ok;
@@ -988,7 +1023,6 @@
     let ok = true;
     try {
       if (kind === 'markdown') {
-        await ensureLib(['marked']);
         const info = await readLocalFileTextSmart(file);
         if (seq !== openSeq) return false;
         renderMarkdownFromData({ path: fileName, size: info.size, encoding: info.encoding, text: info.text }, '', true);
@@ -1059,19 +1093,207 @@
     crumb.title = filePath;
   }
 
+  /* ---------------------------------------------------------------- DOM 正文能力识别 & 降级提示 */
+
+  const DOM_NON_PROSE_BASE =
+    '.trans-block, .bi-zh, .doc-meta, .doc-fallback-notice, .err-card, .card, .welcome, ' +
+    'pre, .code-block, .video-embed, .sheet-tabs, .sheet-body, .img-error';
+  const DOM_NON_PROSE_SELECTOR = DOM_NON_PROSE_BASE + ', .pdf-wrap';
+
+  function hasReadableProseBlocks() {
+    const sel = '#content h1, #content h2, #content h3, #content h4, ' +
+      '#content p, #content li, #content td, #content th, #content figcaption';
+    return $$(sel).some((el) => {
+      if (el.closest(DOM_NON_PROSE_SELECTOR)) return false;
+      if (el.tagName === 'LI' && el.querySelector('p, ul, ol')) return false;
+      if (el.querySelector('img, video, iframe, pre')) return false;
+      const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (t.length < 2) return false;
+      const letters = (t.match(/\p{L}/gu) || []).length;
+      return letters >= 2;
+    });
+  }
+
+  function hasVisibleDocBody(container) {
+    if (!container) return false;
+    if (container.querySelector('img, pre, table, video, iframe')) return true;
+    return Array.from(container.childNodes).some((n) => {
+      if (n.nodeType === 3) return Boolean((n.nodeValue || '').trim());
+      if (n.nodeType !== 1) return false;
+      if (n.classList && (n.classList.contains('doc-meta') || n.classList.contains('doc-fallback-notice'))) {
+        return false;
+      }
+      return Boolean((n.textContent || '').trim());
+    });
+  }
+
+  function makeDocFallbackNotice(msg) {
+    const box = document.createElement('div');
+    box.className = 'doc-fallback-notice';
+    box.setAttribute('role', 'status');
+    box.textContent = String(msg || '');
+    return box;
+  }
+
+  /**
+   * 纯 DOM 安全 Markdown 语义降级渲染器（绝不使用 innerHTML）：
+   * 当 marked 缺失、不可用或解析抛错时，提取标题/列表/代码块/分隔线/段落，
+   * 保证正文仍具备语义结构、目录大纲、代码复制与朗读能力，且天然免疫 XSS。
+   */
+  function renderMarkdownFallback(text) {
+    const frag = document.createDocumentFragment();
+    const lines = String(text == null ? '' : text).replace(/\r\n?/g, '\n').split('\n');
+    let para = [];
+    let listEl = null;
+    let listTag = '';
+    let inFence = false;
+    let fenceChar = '';
+    let fenceLen = 0;
+    let fenceLang = '';
+    let codeLines = [];
+
+    const flushPara = () => {
+      if (!para.length) return;
+      const p = document.createElement('p');
+      p.textContent = para.join(' ');
+      frag.appendChild(p);
+      para = [];
+    };
+
+    const closeList = () => {
+      listEl = null;
+      listTag = '';
+    };
+
+    const flushFence = () => {
+      const pre = document.createElement('pre');
+      const code = document.createElement('code');
+      if (fenceLang && /^[\w+-]+$/.test(fenceLang)) {
+        code.className = 'language-' + fenceLang;
+      }
+      code.textContent = codeLines.join('\n');
+      pre.appendChild(code);
+      frag.appendChild(pre);
+      inFence = false;
+      fenceChar = '';
+      fenceLen = 0;
+      fenceLang = '';
+      codeLines = [];
+    };
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (inFence) {
+        const closeM = /^\s{0,3}(`{3,}|~{3,})\s*$/.exec(line);
+        if (closeM && closeM[1][0] === fenceChar && closeM[1].length >= fenceLen) {
+          flushFence();
+        } else {
+          codeLines.push(line);
+        }
+        continue;
+      }
+
+      const fenceM = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+      if (fenceM) {
+        const info = String(fenceM[2] || '').trim();
+        if (!(fenceM[1][0] === '`' && info.indexOf('`') >= 0)) {
+          flushPara();
+          closeList();
+          inFence = true;
+          fenceChar = fenceM[1][0];
+          fenceLen = fenceM[1].length;
+          fenceLang = info.split(/\s+/)[0] || '';
+          codeLines = [];
+          continue;
+        }
+      }
+
+      if (!line.trim()) {
+        flushPara();
+        closeList();
+        continue;
+      }
+
+      const headM = /^\s{0,3}(#{1,6})\s+(.+?)(?:\s+#+)?\s*$/.exec(line);
+      if (headM) {
+        flushPara();
+        closeList();
+        const level = Math.min(4, headM[1].length);
+        const h = document.createElement('h' + level);
+        h.textContent = headM[2].trim();
+        frag.appendChild(h);
+        continue;
+      }
+
+      if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(line)) {
+        flushPara();
+        closeList();
+        frag.appendChild(document.createElement('hr'));
+        continue;
+      }
+
+      const ulM = /^\s{0,3}[-*+]\s+(.+)$/.exec(line);
+      if (ulM) {
+        flushPara();
+        if (!listEl || listTag !== 'UL') {
+          listEl = document.createElement('ul');
+          listTag = 'UL';
+          frag.appendChild(listEl);
+        }
+        const li = document.createElement('li');
+        li.textContent = ulM[1].trim();
+        listEl.appendChild(li);
+        continue;
+      }
+
+      const olM = /^\s{0,3}\d+[.)]\s+(.+)$/.exec(line);
+      if (olM) {
+        flushPara();
+        if (!listEl || listTag !== 'OL') {
+          listEl = document.createElement('ol');
+          listTag = 'OL';
+          frag.appendChild(listEl);
+        }
+        const li = document.createElement('li');
+        li.textContent = olM[1].trim();
+        listEl.appendChild(li);
+        continue;
+      }
+
+      closeList();
+      para.push(line.trim());
+    }
+
+    if (inFence) flushFence();
+    flushPara();
+    closeList();
+    return frag;
+  }
+
   /* ---------------------------------------------------------------- Markdown */
 
   function renderMarkdownFromData(data, filePath, isLocalPreview) {
     warnOptionalLibsOnce();
-    const parse = lib.marked ? (lib.marked.parse || lib.marked) : null;
+    const rawText = String(data && data.text != null ? data.text : '');
+    const markedLib = lib.marked || (lib.marked = grabLib('marked'));
     let html = null;
-    if (parse) {
+    let fallbackReason = '';
+    if (markedLib) {
       try {
+        const rendered = typeof markedLib.parse === 'function'
+          ? markedLib.parse(rawText, { gfm: true, breaks: false })
+          : markedLib(rawText, { gfm: true, breaks: false });
+        if (typeof rendered !== 'string') {
+          throw new Error('marked 返回了非字符串结果');
+        }
         // 消毒后再进 DOM：内嵌 HTML/事件属性/危险协议全部过滤
-        html = sanitizeHtml(parse(data.text, { gfm: true, breaks: false }));
+        html = sanitizeHtml(rendered);
       } catch (_) {
         html = null;
+        fallbackReason = 'Markdown 渲染失败，已自动降级为纯文本语义排版';
       }
+    } else {
+      fallbackReason = 'Markdown 渲染库（marked）未加载或不可用，已自动降级为安全排版';
     }
 
     const c = $('#content');
@@ -1079,8 +1301,15 @@
       escapeHtml(data.path) + ' · ' + data.size + ' 字节' +
       (data.encoding ? ' · ' + escapeHtml(data.encoding) : '') +
       (isLocalPreview ? ' · 浏览器本地预览' : '');
-    c.innerHTML = '<div class="doc-meta">' + metaLabel + '</div>' +
-      (html != null ? html : '<pre><code>' + escapeHtml(data.text) + '</code></pre>');
+    c.innerHTML = '<div class="doc-meta">' + metaLabel + '</div>' + (html != null ? html : '');
+
+    if (html == null) {
+      c.appendChild(makeDocFallbackNotice(fallbackReason));
+      c.appendChild(renderMarkdownFallback(rawText));
+      toast(fallbackReason, 'warn');
+    } else if (!hasVisibleDocBody(c)) {
+      c.appendChild(makeDocFallbackNotice('该 Markdown 文档没有可显示的正文内容'));
+    }
 
     rewriteImages(filePath);
     fixLinks(filePath);
@@ -1088,13 +1317,11 @@
     enhanceCode();
     buildToc();
     enhanceTts();
-    state.translatable = true;
-    detectDocLanguage(data.text, filePath || data.path);
+    state.translatable = hasReadableProseBlocks();
+    detectDocLanguage(rawText, filePath || data.path);
   }
 
   async function renderMarkdown(filePath, seq) {
-    await ensureLib(['marked']);
-    if (seq !== openSeq) return;
     const data = await api('/api/read', { path: filePath });
     if (seq !== openSeq) return;
     renderMarkdownFromData(data, filePath, false);
@@ -1108,6 +1335,7 @@
    */
   function renderHtmlFromData(data, filePath, isLocalPreview) {
     warnOptionalLibsOnce();
+    if (typeof DOMParser === 'undefined') throw new Error('DOMParser 不可用');
     const doc = new DOMParser().parseFromString(data.text, 'text/html');
 
     // 1) 去掉会执行代码或改变布局的标签
@@ -1174,12 +1402,16 @@
       (title && !hasH1 ? '<h1 class="html-title">' + escapeHtml(title) + '</h1>' : '') +
       safeBody;
 
+    if (!hasVisibleDocBody(c)) {
+      c.appendChild(makeDocFallbackNotice('该 HTML 文档没有可显示的正文内容（原始内容可能为空或仅包含被过滤的脚本/样式）'));
+    }
+
     rewriteImages(filePath);
     fixLinks(filePath);
     enhanceCode();
     buildToc();
     enhanceTts();
-    state.translatable = true;
+    state.translatable = hasReadableProseBlocks();
     detectDocLanguage(body.textContent, filePath || data.path);
   }
 
@@ -1218,7 +1450,8 @@
         fig.innerHTML = '<div class="video-frame"><video controls preload="metadata" src="' +
           escapeAttr(assetUrl(filePath, raw)) + '"></video></div>';
         const p = img.closest('p');
-        (p && p.childNodes.length === 1 ? p : img).replaceWith(fig);
+        const target = p && p.childNodes.length === 1 ? p : img;
+        if (target.parentNode) target.replaceWith(fig);
         return;
       }
 
@@ -1228,6 +1461,7 @@
       const p = img.parentElement;
       const alone = p && p.tagName === 'P' && p.childNodes.length === 1 && p.firstChild === img;
       const anchor = alone ? p : img;
+      if (!anchor.parentNode) return;
       anchor.parentNode.insertBefore(fig, anchor);
       fig.appendChild(img);
       if (alone) p.remove();
@@ -1514,7 +1748,8 @@
       }
     } else {
       code.className = 'language-plaintext';
-      if (!isPlain && !hljs) {
+      if (!isPlain && !hljs && !optionalLibWarned) {
+        optionalLibWarned = true;
         toast('代码高亮库未加载，已按纯文本显示', 'warn');
       }
     }
@@ -2688,23 +2923,30 @@
   /* ---------------------------------------------------------------- Word */
 
   async function renderDocxBuffer(buf, filePath, seq, isLocalPreview) {
-    if (!lib.mammoth) throw new Error('mammoth 库未就绪');
+    const mammoth = lib.mammoth || (lib.mammoth = grabLib('mammoth'));
+    if (!mammoth) throw new Error('mammoth 库未就绪');
     warnOptionalLibsOnce();
-    const out = await lib.mammoth.convertToHtml({ arrayBuffer: buf });
+    const out = await mammoth.convertToHtml({ arrayBuffer: buf });
     if (seq !== openSeq) return;
+    if (!out || typeof out.value !== 'string') {
+      throw new Error('Word 文档解析结果为空或格式无效');
+    }
 
     const c = $('#content');
     // DOCX 是用户下载来的第三方内容：mammoth 的输出同样要过白名单，
     // 否则文档里的图片 onerror / 外链 / 样式属性会直接进入阅读器 DOM。
     const metaLabel = escapeHtml(filePath) + (isLocalPreview ? ' · 浏览器本地预览' : '');
     c.innerHTML = '<div class="doc-meta">' + metaLabel + '</div>' + sanitizeHtml(out.value);
+    if (!hasVisibleDocBody(c)) {
+      c.appendChild(makeDocFallbackNotice('此 Word 文档没有可显示的正文内容（可能为空文档或仅包含暂不支持的元素）'));
+    }
     // Word 里的图片默认是 base64 data URI，直接可以显示；补上放大和目录
     rewriteImages(isLocalPreview ? '' : filePath);
     fixLinks(isLocalPreview ? '' : filePath);
     enhanceCode();
     buildToc();
     enhanceTts();
-    state.translatable = true;
+    state.translatable = hasReadableProseBlocks();
     detectDocLanguage($('#content').textContent, filePath);
   }
 
@@ -2995,25 +3237,31 @@
       if (!mediaPath) return '';
       const key = normalizeZipPath(mediaPath).toLowerCase();
       if (urlCache.has(key)) return urlCache.get(key);
-      const entry = zipMap.get(key);
-      const bytes = entry ? toUint8Array(entry.content) : null;
-      if (!bytes || !bytes.length) {
+      try {
+        const entry = zipMap.get(key);
+        const bytes = entry ? toUint8Array(entry.content) : null;
+        if (!bytes || !bytes.length) {
+          urlCache.set(key, '');
+          return '';
+        }
+        const mime = detectXlsxImageMime(mediaPath, bytes);
+        if (!mime) {
+          urlCache.set(key, '');
+          return '';
+        }
+        let url = '';
+        if (typeof Blob !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+          url = registerBlobUrl(URL.createObjectURL(new Blob([bytes], { type: mime })));
+        } else {
+          url = 'data:' + mime + ';base64,' + bytesToBase64(bytes);
+        }
+        urlCache.set(key, url);
+        return url;
+      } catch (err) {
+        console.warn('Excel 图片解码失败:', mediaPath, err);
         urlCache.set(key, '');
         return '';
       }
-      const mime = detectXlsxImageMime(mediaPath, bytes);
-      if (!mime) {
-        urlCache.set(key, '');
-        return '';
-      }
-      let url = '';
-      if (typeof Blob !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-        url = registerBlobUrl(URL.createObjectURL(new Blob([bytes], { type: mime })));
-      } else {
-        url = 'data:' + mime + ';base64,' + bytesToBase64(bytes);
-      }
-      urlCache.set(key, url);
-      return url;
     }
 
     return { byId, bySheetCell, getUrl };
@@ -3023,7 +3271,14 @@
     if (!lib.XLSX) throw new Error('xlsx 库未就绪');
     const input = buf instanceof ArrayBuffer ? new Uint8Array(buf) : buf;
     const wb = lib.XLSX.read(input, { type: 'array', bookFiles: true });
-    const sheetImages = extractXlsxImages(wb);
+    let sheetImages;
+    try {
+      sheetImages = extractXlsxImages(wb);
+    } catch (err) {
+      console.warn('Excel 图片提取失败，已仅显示表格文字:', err);
+      sheetImages = { byId: new Map(), bySheetCell: new Map(), getUrl: () => '' };
+      toast('Excel 图片提取失败，已仅显示表格文字', 'warn');
+    }
 
     const hiddenMap = new Map();
     if (wb.Workbook && Array.isArray(wb.Workbook.Sheets)) {
@@ -3356,7 +3611,7 @@
     updateBilingualButton();
   }
 
-  function setBilingualMode(mode) {
+  function setBilingualMode(mode, opts) {
     if (mode !== 'off' && !state.translatable) {
       toast('当前文件不支持正文双语；PDF 请用页面上的「双语翻译」', 'warn');
       return;
@@ -3373,8 +3628,7 @@
       toast('已关闭双语对照');
       return;
     }
-    if (mode === 'zh') toast('只显示译文（未翻译的句子仍保留原文）');
-    translateCurrent();
+    translateCurrent(opts);
   }
 
   /** 关闭双语时把逐句重排过的正文还原，并清掉所有译文节点 */
@@ -3530,8 +3784,7 @@
     const sel = '#content p, #content h1, #content h2, #content h3, #content h4, ' +
       '#content li, #content td, #content th, #content figcaption';
     return $$(sel).filter((el) => {
-      if (el.closest('.trans-block')) return false;
-      if (el.closest('pre, .code-block, .video-embed, .pdf-wrap, .doc-meta, .sheet-tabs, .img-error')) return false;
+      if (el.closest(DOM_NON_PROSE_SELECTOR)) return false;
       if (el.tagName === 'LI' && el.querySelector('p, ul, ol')) return false;
       if (el.querySelector('img, video, iframe, pre')) return false;
       const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
@@ -3730,7 +3983,7 @@
               (host ? ' in-host' : '') +
               (el.tagName === 'TD' || el.tagName === 'TH' ? ' in-cell' : '');
             if (host) el.appendChild(node);
-            else el.parentNode.insertBefore(node, el.nextSibling);
+            else if (el.parentNode) el.parentNode.insertBefore(node, el.nextSibling);
             el.classList.add('has-trans');
           }
           setTranslatedNodeText(node, zh);
@@ -3740,9 +3993,9 @@
     return units;
   }
 
-  async function translateCurrent() {
-    if (bi.running) return;
-    if (!state.currentFile || !state.translatable) return;
+  async function translateCurrent(opts) {
+    if (bi.running) return false;
+    if (!state.currentFile || !state.translatable) return false;
     const file = state.currentFile;
 
     if (bi.file !== file || !bi.units.length) {
@@ -3752,9 +4005,26 @@
 
     const units = bi.units;
     if (!units.length) {
-      toast('这一页没有需要翻译的句子');
-      return;
+      const hasProse = extOf(file) === 'pdf' ? false : hasReadableProseBlocks();
+      bi.mode = 'off';
+      bi.file = null;
+      bi.units = [];
+      document.body.classList.remove('trans-dual', 'trans-zh');
+      document.body.classList.add('trans-off');
+      updateBilingualButton();
+      if (!(opts && opts.autoResume)) {
+        try { localStorage.setItem(LS.bilingual, 'off'); } catch (_) { /* ignore */ }
+      }
+      if (!hasProse) {
+        state.translatable = false;
+        toast('当前文档没有可翻译的正文段落', 'warn');
+      } else {
+        toast('当前文档已是目标语言，无需翻译');
+      }
+      return false;
     }
+
+    if (bi.mode === 'zh') toast('只显示译文（未翻译的句子仍保留原文）');
 
     // 先把已经缓存的译文填进去（切换文件回来时立刻可见）
     units.forEach((u) => {
@@ -3838,19 +4108,30 @@
   }
 
   function renderEngineStatus(engine) {
+    const eng = engine || {};
     const st = $('#tm-engine-status');
     const pathEl = $('#tm-engine-path');
-    if (!st) return;
-    st.className = 'tm-status ' + (engine.available ? 'ok' : 'err');
-    st.textContent = engine.available ? '已安装' : '未安装';
-    pathEl.textContent = engine.path || '';
+    if (st) {
+      st.className = 'tm-status ' + (eng.available ? 'ok' : 'err');
+      st.textContent = eng.available ? '已安装' : '未安装';
+    }
+    if (pathEl) pathEl.textContent = eng.path || '';
 
     const ts = $('#tm-tts-status');
     if (ts) {
-      const ok = !!(engine.tts && engine.tts.available);
+      const ok = !!(eng.tts && eng.tts.available);
       ts.className = 'tm-status ' + (ok ? 'ok' : 'err');
       ts.textContent = ok ? '已安装' : '未安装';
-      ts.title = (engine.tts && engine.tts.path) || '';
+      ts.title = (eng.tts && eng.tts.path) || '';
+    }
+
+    if (installInFlight) {
+      setInstallStatusBadges(
+        installTargetInFlight === 'all' || installTargetInFlight === 'pdf2zh',
+        installTargetInFlight === 'all' || installTargetInFlight === 'edge-tts',
+        '安装中…',
+        'tm-status'
+      );
     }
   }
 
@@ -3901,10 +4182,23 @@
     $('#tm-datadir').textContent = transCfg.dataDir || '';
     toggleOpenAIBlock();
     renderEngineStatus(st.engine);
-    $('#tm-log').hidden = true;
-    $('#tm-log').textContent = '';
+    const logEl = $('#tm-log');
+    if (!installInFlight && logEl) {
+      logEl.hidden = true;
+      logEl.textContent = '';
+    }
+    setInstallButtonsDisabled(installInFlight);
     $('#trans-modal').hidden = false;
-    if (autoInstall && !st.engine.available) startEngineInstall();
+    if (!installInFlight) {
+      if (autoInstall === 'edge-tts') {
+        if (!(st.engine && st.engine.tts && st.engine.tts.available)) {
+          startEngineInstall('edge-tts');
+        }
+      } else if (autoInstall && !(st.engine && st.engine.available)) {
+        const autoTarget = st.engine && st.engine.tts && st.engine.tts.available ? 'pdf2zh' : 'all';
+        startEngineInstall(autoTarget);
+      }
+    }
   }
 
   function closeTranslateSettings() {
@@ -3976,56 +4270,158 @@
     }
   }
 
-  async function startEngineInstall() {
-    const log = $('#tm-log');
-    const btn = $('#tm-install');
+  let installInFlight = false;
+  let installPollTimer = null;
+  let installTargetInFlight = 'all';
+
+  function normalizeInstallTarget(target) {
+    return target === 'pdf2zh' || target === 'edge-tts' || target === 'all' ? target : 'all';
+  }
+
+  function setInstallButtonsDisabled(disabled) {
+    const flag = !!disabled;
+    const btnPdf = $('#tm-install');
+    const btnTts = $('#tm-install-tts');
+    if (btnPdf) btnPdf.disabled = flag;
+    if (btnTts) btnTts.disabled = flag;
+  }
+
+  function setInstallStatusBadges(wantPdf, wantTts, text, cls) {
     const st = $('#tm-engine-status');
-    btn.disabled = true;
-    log.hidden = false;
-    log.textContent = '正在启动安装…';
-    st.className = 'tm-status';
-    st.textContent = '安装中…';
-    try {
-      const r = await apiPost('/api/pdf-engine/install');
-      pollInstall(r.job.id);
-    } catch (e) {
-      btn.disabled = false;
-      st.className = 'tm-status err';
-      st.textContent = '安装失败';
-      log.textContent = e.message;
-      toast('安装失败：' + e.message, 'err');
+    const ts = $('#tm-tts-status');
+    if (wantPdf && st) {
+      st.className = cls;
+      st.textContent = text;
+    }
+    if (wantTts && ts) {
+      ts.className = cls;
+      ts.textContent = text;
     }
   }
 
-  async function pollInstall(jobId) {
+  async function startEngineInstall(target = 'all') {
+    const normTarget = normalizeInstallTarget(target);
+    if (installInFlight) {
+      setInstallButtonsDisabled(true);
+      return;
+    }
+    const wantPdf = normTarget === 'all' || normTarget === 'pdf2zh';
+    const wantTts = normTarget === 'all' || normTarget === 'edge-tts';
     const log = $('#tm-log');
-    const btn = $('#tm-install');
-    const st = $('#tm-engine-status');
-    try {
-      const r = await api('/api/pdf-translate/status', { id: jobId });
+    if (installPollTimer) {
+      clearTimeout(installPollTimer);
+      installPollTimer = null;
+    }
+    installInFlight = true;
+    installTargetInFlight = normTarget;
+    setInstallButtonsDisabled(true);
+    if (log) {
       log.hidden = false;
-      log.textContent = (r.job.log || []).join('\n');
-      log.scrollTop = log.scrollHeight;
-      if (r.job.status === 'running') {
-        st.className = 'tm-status';
-        st.textContent = '安装中…';
-        setTimeout(() => pollInstall(jobId), 1500);
+      log.textContent = '正在启动安装…';
+    }
+    setInstallStatusBadges(wantPdf, wantTts, '安装中…', 'tm-status');
+    try {
+      const r = await apiPost('/api/pdf-engine/install', { target: normTarget });
+      if (!r || !r.job || !r.job.id) throw new Error('无效的安装任务响应');
+      pollInstall(r.job.id, normTarget);
+    } catch (e) {
+      installInFlight = false;
+      setInstallButtonsDisabled(false);
+      if (log) {
+        log.hidden = false;
+        log.textContent = e && e.message ? e.message : String(e || '安装失败');
+      }
+      const isBusy = !!(e && (e.status === 409 || (e.data && e.data.code === 'install-busy')));
+      if (isBusy) {
+        toast((e && e.message) || '已有安装任务正在运行，请等待完成', 'warn');
+        await refreshEngineStatus();
         return;
       }
-      btn.disabled = false;
-      if (r.job.status === 'done') {
-        st.className = 'tm-status ok';
-        st.textContent = '已安装';
-        toast('PDF 翻译引擎安装完成');
-        refreshEngineStatus();
+      setInstallStatusBadges(wantPdf, wantTts, '安装失败', 'tm-status err');
+      toast('安装失败：' + (e && e.message ? e.message : String(e || '')), 'err');
+    }
+  }
+
+  async function pollInstall(jobId, target) {
+    const fallbackTarget = normalizeInstallTarget(target);
+    const log = $('#tm-log');
+    try {
+      const r = await api('/api/pdf-translate/status', { id: jobId });
+      const job = r && r.job;
+      if (!job) throw new Error('无效的安装任务状态');
+      const meta = job.meta || {};
+      const effTarget = normalizeInstallTarget(meta.target || fallbackTarget);
+      const wantPdf = effTarget === 'all' || effTarget === 'pdf2zh';
+      const wantTts = effTarget === 'all' || effTarget === 'edge-tts';
+      const results = meta.results || {};
+      installTargetInFlight = effTarget;
+
+      if (log) {
+        log.hidden = false;
+        log.textContent = (job.log || []).join('\n');
+        log.scrollTop = log.scrollHeight;
+      }
+      if (job.status === 'running') {
+        setInstallStatusBadges(wantPdf, wantTts, '安装中…', 'tm-status');
+        installPollTimer = setTimeout(() => pollInstall(jobId, effTarget), 1500);
+        return;
+      }
+
+      installPollTimer = null;
+      installInFlight = false;
+      setInstallButtonsDisabled(false);
+
+      const refreshed = await refreshEngineStatus();
+      if (!refreshed && !installInFlight) {
+        const st = $('#tm-engine-status');
+        const ts = $('#tm-tts-status');
+        if (wantPdf && st) {
+          const pdfOk = results.pdf2zh ? !!results.pdf2zh.ok : job.status === 'done';
+          st.className = 'tm-status ' + (pdfOk ? 'ok' : 'err');
+          st.textContent = pdfOk ? '已安装' : '安装失败';
+        }
+        if (wantTts && ts) {
+          const ttsOk = results.edgeTts ? !!results.edgeTts.ok : job.status === 'done';
+          ts.className = 'tm-status ' + (ttsOk ? 'ok' : 'err');
+          ts.textContent = ttsOk ? '已安装' : '安装失败';
+        }
+      }
+
+      if (job.status === 'done') {
+        if (effTarget === 'edge-tts') toast('语音朗读引擎安装完成');
+        else if (effTarget === 'pdf2zh') toast('PDF 翻译引擎安装完成');
+        else toast('PDF 翻译引擎与语音引擎安装完成');
+      } else if (meta.partial) {
+        const pdfOk = !!(results.pdf2zh && results.pdf2zh.ok);
+        const ttsOk = !!(results.edgeTts && results.edgeTts.ok);
+        if (!pdfOk && ttsOk) {
+          toast('PDF 引擎安装失败，但语音引擎已安装就绪（详情见日志）', 'warn');
+        } else if (pdfOk && !ttsOk) {
+          toast('语音引擎安装失败，但 PDF 引擎已安装就绪（详情见日志）', 'warn');
+        } else {
+          toast('部分引擎安装失败，详情见日志', 'warn');
+        }
+      } else if (effTarget === 'edge-tts') {
+        toast('语音引擎安装失败，详情见日志', 'err');
+      } else if (effTarget === 'pdf2zh') {
+        toast('PDF 引擎安装失败，详情见日志', 'err');
       } else {
-        st.className = 'tm-status err';
-        st.textContent = '安装失败';
         toast('安装失败，详情见日志', 'err');
       }
     } catch (e) {
-      btn.disabled = false;
-      toast('安装状态获取失败：' + e.message, 'err');
+      installPollTimer = null;
+      installInFlight = false;
+      setInstallButtonsDisabled(false);
+      const refreshed = await refreshEngineStatus();
+      if (!refreshed && !installInFlight) {
+        setInstallStatusBadges(
+          fallbackTarget === 'all' || fallbackTarget === 'pdf2zh',
+          fallbackTarget === 'all' || fallbackTarget === 'edge-tts',
+          '安装失败',
+          'tm-status err'
+        );
+      }
+      toast('安装状态获取失败：' + (e && e.message ? e.message : String(e || '')), 'err');
     }
   }
 
@@ -4090,7 +4486,10 @@
     $('.tm-backdrop').addEventListener('click', closeTranslateSettings);
     $('#tm-service').addEventListener('change', toggleOpenAIBlock);
     $('#tm-save').addEventListener('click', saveTranslateSettings);
-    $('#tm-install').addEventListener('click', startEngineInstall);
+    const btnInstallPdf = $('#tm-install');
+    if (btnInstallPdf) btnInstallPdf.addEventListener('click', () => startEngineInstall('pdf2zh'));
+    const btnInstallTts = $('#tm-install-tts');
+    if (btnInstallTts) btnInstallTts.addEventListener('click', () => startEngineInstall('edge-tts'));
 
     const clearKeyBtn = $('#tm-key-clear');
     if (clearKeyBtn) {
@@ -4148,7 +4547,7 @@
     const node = range.startContainer;
     const el = node.parentElement;
     if (!el || !el.closest('#content')) return null;
-    if (el.closest('pre, code, .code-block, .trans-block, .bi-zh, .doc-meta, .sheet-body, .img-error')) {
+    if (el.closest('code') || el.closest(DOM_NON_PROSE_BASE)) {
       return null;
     }
     if (el.closest('.pdf-wrap') && !el.closest('.pdf-flow-src-text, .bi-en')) {
@@ -5207,7 +5606,7 @@
   function enhanceTts() {
     const sel = '#content h1, #content h2, #content h3, #content h4, #content p, #content li, #content figcaption';
     $$(sel).forEach((el) => {
-      if (el.closest('.trans-block, .bi-zh, .doc-meta, .code-block, .video-embed, .pdf-wrap, .sheet-tabs, .img-error')) return;
+      if (el.closest(DOM_NON_PROSE_SELECTOR)) return;
       if (el.querySelector(':scope > .tts-block-btn')) return;
       if (el.querySelector('p, ul, ol, img, video, iframe, pre')) return;
       if (!readableText(el)) return;
@@ -5271,7 +5670,7 @@
         if (tts.lastMetric && tts.lastMetric.how === 'pending') tts.lastMetric.how = 'none';
         tts.playing = false;
         clearTtsCurrent();
-        toast('语音引擎不可用，请检查网络或在设置里安装语音引擎', 'err');
+        toast('语音引擎不可用，请检查网络或在「翻译设置…」里点击「安装 / 修复语音引擎」', 'err');
         return;
       }
       if (k === 0 && tts.lastMetric && tts.lastMetric.how === 'pending') {
@@ -5353,7 +5752,7 @@
     const tgtLang = targetLang();
     const sel = '#content h1, #content h2, #content h3, #content h4, #content p, #content li, #content figcaption';
     $$(sel).forEach((el) => {
-      if (el.closest('.trans-block, .bi-zh, .doc-meta, .code-block, .video-embed, .pdf-wrap, .sheet-tabs, .img-error')) return;
+      if (el.closest(DOM_NON_PROSE_SELECTOR)) return;
       if (el.tagName === 'LI' && el.querySelector('p, ul, ol')) return;
       if (el.querySelector('img, video, iframe, pre')) return;
 
@@ -5464,7 +5863,7 @@
       if (seq !== tts.seq) return;
       if (r.how === 'none') {
         if (tts.lastMetric && tts.lastMetric.how === 'pending') tts.lastMetric.how = 'none';
-        toast('语音引擎不可用，请检查网络或在设置里安装语音引擎', 'err');
+        toast('语音引擎不可用，请检查网络或在「翻译设置…」里点击「安装 / 修复语音引擎」', 'err');
         stopTts();
         return;
       }
@@ -5547,6 +5946,11 @@
       toggleTtsPause();
       return;
     }
+    if (!state.currentFile || (extOf(state.currentFile) !== 'pdf' && !hasReadableProseBlocks())) {
+      stopTts();
+      toast('当前文档没有可朗读的正文段落', 'warn');
+      return;
+    }
     const token = stopPlayback();
     const loadToken = ++ttsLoadToken;
     tts.loading = true;
@@ -5578,7 +5982,7 @@
       if (token !== tts.seq) return;
       stopTts();
       if (e.status === 409) {
-        toast('PDF 朗读需要先安装 PDF 引擎：顶部菜单「视图 → 翻译设置…」→ 安装 / 修复引擎', 'err');
+        toast('PDF 朗读需要先安装 PDF 引擎（普通文档可独立安装语音引擎）：顶部菜单「视图 → 翻译设置…」→ 安装 / 修复 PDF 引擎', 'err');
       } else {
         toast('朗读失败：' + e.message, 'err');
       }
@@ -6067,7 +6471,7 @@
     let node = walker.nextNode();
     while (node && ranges.length < 2000) {
       const pe = node.parentElement;
-      if (pe && pe.closest('.bi-zh, .trans-block, .doc-meta, .tts-block-btn, .code-copy, .pdf-bar, .pdf-flow-bar, .pdf-flow-page-head, .pdf-progress, .pdf-log, .pdf-block-trans-btn')) {
+      if (pe && pe.closest('.bi-zh, .trans-block, .doc-meta, .doc-fallback-notice, .err-card, .card, .welcome, .img-error, .media-error, .tts-block-btn, .code-copy, .pdf-bar, .pdf-flow-bar, .pdf-flow-page-head, .pdf-flow-loading, .pdf-progress, .pdf-log, .pdf-block-trans-btn')) {
         node = walker.nextNode();
         continue;
       }
@@ -6339,8 +6743,8 @@
     refreshStats: updateStats,
     bilingual: {
       mode: function () { return bi.mode; },
-      setMode: function (m) { setBilingualMode(m); },
-      translate: function () { return translateCurrent(); }
+      setMode: function (m, opts) { setBilingualMode(m, opts); },
+      translate: function (opts) { return translateCurrent(opts); }
     },
     pdfFlow: function () { return state.pdfFlow; },
     openTranslateSettings: openTranslateSettings,
