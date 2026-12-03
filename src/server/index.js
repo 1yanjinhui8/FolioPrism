@@ -718,7 +718,7 @@ async function handleRequest(req, res) {
     return sendFile(req, res, target);
   }
 
-  /* --- 静态：/shared/<path>（前后端共用模块，目前只有 formats.js） --- */
+  /* --- 静态：/shared/<path>（UMD 共享模块：formats.js / pdf_layout.js） --- */
   if (pathname.startsWith('/shared/')) {
     const rel = pathname.slice('/shared/'.length);
     const target = safeJoin(SHARED_DIR, rel);
@@ -1333,13 +1333,40 @@ async function handleRequest(req, res) {
   }
 
   if (pathname === '/api/pdf-engine/install' && req.method === 'POST') {
+    const VALID_INSTALL_TARGETS = new Set(['all', 'pdf2zh', 'edge-tts']);
+    let body;
     try {
-      const r = translator.startInstall();
-      return sendJson(res, 200, r);
+      body = await readJsonBody(req);
     } catch (e) {
       return sendJson(res, 400, {
+        error: (e && e.message) || '请求体不是合法 JSON',
+        code: 'invalid-json',
+      });
+    }
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+      return sendJson(res, 400, {
+        error: '请求体必须是 JSON 对象',
+        code: 'invalid-json',
+      });
+    }
+    const hasTarget =
+      Object.prototype.hasOwnProperty.call(body, 'target') && body.target !== undefined;
+    const target = hasTarget ? body.target : 'all';
+    if (typeof target !== 'string' || !VALID_INSTALL_TARGETS.has(target)) {
+      return sendJson(res, 400, {
+        error: '无效的安装目标：' + String(target),
+        code: 'invalid-target',
+      });
+    }
+    try {
+      const r = translator.startInstall({ target });
+      return sendJson(res, 200, Object.assign({ ok: true }, r));
+    } catch (e) {
+      const code = (e && e.code) || '';
+      const status = code === 'install-busy' ? 409 : 400;
+      return sendJson(res, status, {
         error: (e && e.message) || String(e),
-        code: (e && e.code) || '',
+        code,
       });
     }
   }
@@ -1467,7 +1494,9 @@ function tryListen(idx, candidates, onOk, onFail) {
   server.listen(p, '127.0.0.1', () => {
     server.removeListener('error', onError);
     server.on('error', (e) => console.error('server error:', (e && e.stack) || e));
-    onOk(p);
+    const addr = server.address();
+    const boundPort = addr && typeof addr.port === 'number' && addr.port > 0 ? addr.port : p;
+    onOk(boundPort);
   });
 }
 
@@ -1475,13 +1504,14 @@ function tryListen(idx, candidates, onOk, onFail) {
  * 启动 HTTP 服务。Electron 主进程通过它拿端口，再把窗口指到 localhost。
  *
  * @param {object} [opts]
- * @param {number} [opts.port]          起始端口（占用时自动往后试）
+ * @param {number} [opts.port]          起始端口（占用时自动往后试；传 0 则由系统分配临时端口）
  * @param {string} [opts.root]          默认打开的目录
  * @param {boolean} [opts.openBrowser]  是否用系统浏览器打开（Electron 下必须为 false）
  * @returns {Promise<number>} 实际监听的端口
  */
 function start(opts) {
   const o = opts || {};
+  const useEphemeral = o.port === 0;
   if (Number.isFinite(o.port) && o.port > 0) PORT = o.port;
   if (o.root) {
     ROOT = o.root;
@@ -1491,8 +1521,12 @@ function start(opts) {
   const openBrowser = o.openBrowser === undefined ? !NO_OPEN : !!o.openBrowser;
 
   const candidates = [];
-  for (let p = PORT; p <= Math.max(PORT, 7795); p++) candidates.push(p);
-  if (!candidates.length) candidates.push(PORT);
+  if (useEphemeral) {
+    candidates.push(0);
+  } else {
+    for (let p = PORT; p <= Math.max(PORT, 7795); p++) candidates.push(p);
+    if (!candidates.length) candidates.push(PORT);
+  }
 
   return new Promise((resolve, reject) => {
     tryListen(

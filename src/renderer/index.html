@@ -203,11 +203,12 @@
           <strong>语音朗读引擎</strong>
           <span id="tm-tts-status" class="tm-status">检测中…</span>
         </div>
-        <p class="tm-hint">PDF 翻译基于开源项目 <b>PDFMathTranslate（pdf2zh）</b>：保留公式、图表、表格和分栏，生成「原文 + 译文」对照 PDF。安装按钮会同时装好 PDF 翻译和语音合成引擎，约 1–3 分钟。</p>
-        <div class="tm-row">
-          <button id="tm-install" class="btn">安装 / 修复引擎</button>
-          <span class="tm-hint" id="tm-engine-path"></span>
+        <p class="tm-hint">PDF 翻译基于开源项目 <b>PDFMathTranslate（pdf2zh）</b>：保留公式、图表、表格和分栏，生成「原文 + 译文」对照 PDF。PDF 翻译引擎与语音朗读引擎（edge-tts）可分别独立安装/修复，互不阻塞，约 1–3 分钟。</p>
+        <div class="tm-row tm-engine-actions">
+          <button id="tm-install" type="button" class="btn">安装 / 修复 PDF 引擎</button>
+          <button id="tm-install-tts" type="button" class="btn">安装 / 修复语音引擎</button>
         </div>
+        <span class="tm-hint tm-engine-path" id="tm-engine-path"></span>
         <pre id="tm-log" class="tm-log" hidden></pre>
       </div>
     </div>

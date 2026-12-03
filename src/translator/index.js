@@ -375,13 +375,14 @@ function findPdf2zhPython() {
 function engineInfo() {
   const exe = findPdf2zh();
   const ttsExe = findEdgeTts();
+  const py = findPdf2zhPython();
   return {
     available: !!exe,
     path: exe,
     uv: findUv(),
-    toolPython: fs.existsSync(toolPythonPath()) ? toolPythonPath() : '',
+    toolPython: py || '',
     tts: { available: !!ttsExe, path: ttsExe },
-    hint: exe ? '' : '首次使用请点「安装翻译引擎」，会通过 uv 安装 PDFMathTranslate（pdf2zh）。',
+    hint: exe ? '' : '首次使用请点「安装 / 修复 PDF 引擎」，会通过 uv 安装 PDFMathTranslate（pdf2zh）。',
   };
 }
 
@@ -2236,7 +2237,7 @@ async function synthesizeSpeech(text, opts) {
 /** 用 pdf2zh 自带的 PyMuPDF 抽出 PDF 每页文字，供朗读使用 */
 function extractPdfText(file) {
   return new Promise((resolve, reject) => {
-    const py = toolPythonPath();
+    const py = findPdf2zhPython() || toolPythonPath();
     if (!py || !fs.existsSync(py)) {
       reject(Object.assign(new Error('需要先安装 PDF 引擎'), { code: 'engine-missing' }));
       return;
@@ -2484,7 +2485,7 @@ const PDF_PAGES_EXTRACT_SCRIPT = [
 /** 用 pdf2zh 自带的 PyMuPDF 按页与段落抽取结构化 PDF 文本，供流式阅读逐页/逐段翻译使用 */
 function extractPdfPages(file) {
   return new Promise((resolve, reject) => {
-    const py = toolPythonPath();
+    const py = findPdf2zhPython() || toolPythonPath();
     if (!py || !fs.existsSync(py)) {
       reject(Object.assign(new Error('需要先安装 PDF 引擎'), { code: 'engine-missing' }));
       return;
@@ -2662,6 +2663,12 @@ function killChild(child) {
 }
 
 function killAllChildren() {
+  if (activeInstallJob && activeInstallJob.status === 'running') {
+    activeInstallJob.aborted = true;
+  }
+  if (activePdfJob && activePdfJob.status === 'running') {
+    activePdfJob.cancelled = true;
+  }
   resetTtsWorker();
   for (const c of Array.from(activeChildren)) killChild(c);
   activeChildren.clear();
@@ -2725,7 +2732,7 @@ function publicJob(job) {
     progress: job.progress,
     error: job.error,
     log: job.log.slice(-120),
-    meta: job.meta,
+    meta: job.meta ? JSON.parse(JSON.stringify(job.meta)) : {},
     startedAt: job.startedAt,
     endedAt: job.endedAt,
     elapsed: Math.round(((job.endedAt || Date.now()) - job.startedAt) / 1000),
@@ -2897,6 +2904,7 @@ function cancelPdfJob(id) {
   // 带 id 时只允许取消该任务：以前任意窗口点「取消」都会杀掉全局唯一任务，
   // 同时开两个 PDF 时会出现「取消 A 结果 B 停了」。
   if (id && String(id) !== String(job.id)) return publicJob(job);
+  job.cancelled = true;
   job.status = 'error';
   job.error = '已取消翻译';
   job.log.push('用户取消了翻译，正在终止 pdf2zh');
@@ -3001,9 +3009,20 @@ scheduleCachePrune();
 const PDF2ZH_WRAPPER_SCRIPT = [
   'import re, sys, threading, time',
   'from urllib.parse import urlsplit',
-  'import requests',
-  'import pdf2zh.translator as _pt',
-  'from pdf2zh.pdf2zh import main as _pdf2zh_main',
+  'try:',
+  '    import requests',
+  'except Exception:',
+  '    requests = None',
+  '',
+  '_IMPORT_ERR = None',
+  '_pt = None',
+  '_pdf2zh_main = None',
+  '_BING_TAGGED_ERR = False',
+  'try:',
+  '    import pdf2zh.translator as _pt',
+  '    from pdf2zh.pdf2zh import main as _pdf2zh_main',
+  'except Exception as _imp_err:',
+  '    _IMPORT_ERR = _imp_err',
   '',
   '_PLACEHOLDER_RE = re.compile(r"\\{\\s*v\\d[\\d\\s]*\\}")',
   '_SENT_END_RE = re.compile(r"(?:[.!?。！？؟۔।॥]\\s|[.!?。！？؟۔।॥]$|\\n)")',
@@ -3044,15 +3063,27 @@ const PDF2ZH_WRAPPER_SCRIPT = [
   '    return parts',
   '',
   'def _patch_bing():',
-  '    orig_cls = _pt.BingTranslator',
-  '    orig_init = orig_cls.__init__',
+  '    if _pt is None:',
+  '        raise RuntimeError("pdf2zh.translator unavailable")',
+  '    if requests is None:',
+  '        raise RuntimeError("requests unavailable")',
+  '    orig_cls = getattr(_pt, "BingTranslator", None)',
+  '    orig_init = getattr(orig_cls, "__init__", None) if orig_cls is not None else None',
+  '    orig_do = getattr(orig_cls, "do_translate", None) if orig_cls is not None else None',
+  '    if orig_cls is None or not callable(orig_init) or not callable(orig_do):',
+  '        raise RuntimeError("BingTranslator API incompatible")',
   '    def patched_init(self, lang_in, lang_out, model, ignore_cache=False, **kwargs):',
   '        orig_init(self, lang_in, lang_out, model, ignore_cache=ignore_cache, **kwargs)',
   '        self._fp_lock = threading.Lock()',
   '        self._fp_local = threading.local()',
   '        self._fp_auth = None',
-  '        self.add_cache_impact_parameters("fp_chunk", 1)',
+  '        if hasattr(self, "add_cache_impact_parameters") and callable(self.add_cache_impact_parameters):',
+  '            self.add_cache_impact_parameters("fp_chunk", 1)',
+  '        else:',
+  '            print("[FolioPrism][wrapper-patch-skipped] BingTranslator missing add_cache_impact_parameters", file=sys.stderr, flush=True)',
   '    def _fp_session(self):',
+  '        if requests is None:',
+  '            raise RuntimeError("requests unavailable")',
   '        sess = getattr(self._fp_local, "session", None)',
   '        if sess is None:',
   '            sess = requests.Session()',
@@ -3063,39 +3094,54 @@ const PDF2ZH_WRAPPER_SCRIPT = [
   '            now = time.monotonic()',
   '            if not force and self._fp_auth and now < self._fp_auth["exp"]:',
   '                return self._fp_auth',
-  '            sess = self._fp_session()',
-  '            r = sess.get(self.endpoint, headers=self.headers, timeout=30)',
-  '            r.raise_for_status()',
-  '            sp = urlsplit(r.url)',
-  '            origin = f"{sp.scheme}://{sp.netloc}"',
-  '            ig_m = re.findall(r\'"ig":"(.*?)"\', r.text) or re.findall(r\'IG:"(.*?)"\', r.text)',
-  '            iid_m = re.findall(r\'data-iid="(translator\\.\\d+)"\', r.text) or re.findall(r\'data-iid="(.*?)"\', r.text)',
-  '            kt_m = re.findall(r"params_AbusePreventionHelper\\s*=\\s*\\[(.*?),\\"(.*?)\\",", r.text)',
-  '            if not ig_m or not iid_m or not kt_m:',
-  '                raise RuntimeError("Bing auth parse failed")',
-  '            self._fp_auth = {',
-  '                "origin": origin,',
-  '                "ig": ig_m[0],',
-  '                "iid": iid_m[-1],',
-  '                "key": kt_m[0][0],',
-  '                "token": kt_m[0][1],',
-  '                "cookies": sess.cookies.get_dict(),',
-  '                "exp": now + 300.0,',
-  '            }',
-  '            return self._fp_auth',
+  '            endpoint = getattr(self, "endpoint", None)',
+  '            headers = getattr(self, "headers", None)',
+  '            if not endpoint or headers is None:',
+  '                raise RuntimeError("BingTranslator missing endpoint/headers")',
+  '            try:',
+  '                sess = _fp_session(self)',
+  '                r = sess.get(endpoint, headers=headers, timeout=30)',
+  '                r.raise_for_status()',
+  '                sp = urlsplit(r.url)',
+  '                origin = f"{sp.scheme}://{sp.netloc}"',
+  '                ig_m = re.findall(r\'"ig":"(.*?)"\', r.text) or re.findall(r\'IG:"(.*?)"\', r.text)',
+  '                iid_m = re.findall(r\'data-iid="(translator\\.\\d+)"\', r.text) or re.findall(r\'data-iid="(.*?)"\', r.text)',
+  '                kt_m = re.findall(r"params_AbusePreventionHelper\\s*=\\s*\\[(.*?),\\"(.*?)\\",", r.text)',
+  '                if not ig_m or not iid_m or not kt_m:',
+  '                    raise RuntimeError("Bing auth parse failed")',
+  '                self._fp_auth = {',
+  '                    "origin": origin,',
+  '                    "ig": ig_m[0],',
+  '                    "iid": iid_m[-1],',
+  '                    "key": kt_m[0][0],',
+  '                    "token": kt_m[0][1],',
+  '                    "cookies": sess.cookies.get_dict(),',
+  '                    "exp": now + 300.0,',
+  '                }',
+  '                return self._fp_auth',
+  '            except Exception as exc:',
+  '                global _BING_TAGGED_ERR',
+  '                _BING_TAGGED_ERR = True',
+  '                print(f"[FolioPrism][bing-auth-failed] {exc}", file=sys.stderr, flush=True)',
+  '                raise RuntimeError(f"[FolioPrism][bing-auth-failed] {exc}") from exc',
   '    def _fp_translate_once(self, chunk, force=False):',
-  '        auth = self._fp_get_auth(force=force)',
-  '        sess = self._fp_session()',
+  '        auth = _fp_get_auth(self, force=force)',
+  '        sess = _fp_session(self)',
   '        if auth["cookies"]:',
   '            sess.cookies.update(auth["cookies"])',
-  '        headers = dict(self.headers)',
+  '        base_headers = getattr(self, "headers", None)',
+  '        lang_in = getattr(self, "lang_in", None)',
+  '        lang_out = getattr(self, "lang_out", None)',
+  '        if base_headers is None or lang_in is None or lang_out is None:',
+  '            raise RuntimeError("BingTranslator missing headers/lang_in/lang_out")',
+  '        headers = dict(base_headers)',
   '        headers["Referer"] = auth["origin"] + "/translator"',
   '        headers["Origin"] = auth["origin"]',
   '        r = sess.post(',
   '            f\'{auth["origin"]}/ttranslatev3?isVertical=1&IG={auth["ig"]}&IID={auth["iid"]}\',',
   '            data={',
-  '                "fromLang": self.lang_in,',
-  '                "to": self.lang_out,',
+  '                "fromLang": lang_in,',
+  '                "to": lang_out,',
   '                "text": chunk,',
   '                "token": auth["token"],',
   '                "key": auth["key"],',
@@ -3110,6 +3156,9 @@ const PDF2ZH_WRAPPER_SCRIPT = [
   '            raise RuntimeError("Bing returned empty translation")',
   '        return tr',
   '    def patched_do_translate(self, text):',
+  '        if any(getattr(self, attr, None) is None for attr in ("endpoint", "headers", "lang_in", "lang_out")):',
+  '            print("[FolioPrism][wrapper-patch-skipped] BingTranslator missing expected attributes, falling back to original do_translate", file=sys.stderr, flush=True)',
+  '            return orig_do(self, text)',
   '        chunks = _fp_split_chunks(text, 900)',
   '        out = []',
   '        for chunk in chunks:',
@@ -3125,17 +3174,40 @@ const PDF2ZH_WRAPPER_SCRIPT = [
   '                except Exception as exc:',
   '                    last_err = exc',
   '            if not tr:',
-  '                raise last_err or RuntimeError("Bing translation failed")',
+  '                global _BING_TAGGED_ERR',
+  '                _BING_TAGGED_ERR = True',
+  '                msg = str(last_err or "Bing translation failed")',
+  '                if "[FolioPrism][bing-auth-failed]" not in msg:',
+  '                    print(f"[FolioPrism][bing-translate-failed] {msg}", file=sys.stderr, flush=True)',
+  '                raise last_err or RuntimeError(f"[FolioPrism][bing-translate-failed] {msg}")',
   '            out.append(tr)',
-  '        sep = "" if str(self.lang_out or "").lower().startswith(("zh", "ja", "ko")) else " "',
+  '        sep = "" if str(getattr(self, "lang_out", "") or "").lower().startswith(("zh", "ja", "ko")) else " "',
   '        return sep.join(out)',
   '    orig_cls.__init__ = patched_init',
   '    orig_cls.do_translate = patched_do_translate',
   '',
   'if __name__ == "__main__":',
-  '    _patch_bing()',
+  '    if _IMPORT_ERR is not None or not callable(_pdf2zh_main):',
+  '        print(f"[FolioPrism][wrapper-failed] import error: {_IMPORT_ERR or \'main not callable\'}", file=sys.stderr, flush=True)',
+  '        sys.exit(1)',
+  '    try:',
+  '        _patch_bing()',
+  '    except Exception as exc:',
+  '        print(f"[FolioPrism][wrapper-patch-skipped] {exc}", file=sys.stderr, flush=True)',
   '    sys.argv = ["pdf2zh"] + sys.argv[1:]',
-  '    sys.exit(_pdf2zh_main())',
+  '    try:',
+  '        sys.exit(_pdf2zh_main())',
+  '    except SystemExit:',
+  '        raise',
+  '    except Exception as exc:',
+  '        msg = str(exc)',
+  '        if (',
+  '            not _BING_TAGGED_ERR',
+  '            and "[FolioPrism][bing-auth-failed]" not in msg',
+  '            and "[FolioPrism][bing-translate-failed]" not in msg',
+  '        ):',
+  '            print(f"[FolioPrism][wrapper-failed] {msg}", file=sys.stderr, flush=True)',
+  '        sys.exit(1)',
 ].join('\n');
 
 function validatePdfLanguages(configSource, detectedLang, targetLang) {
@@ -3297,76 +3369,234 @@ async function startPdfTranslate(file, opts) {
     env.OPENAI_MODEL = config.openai.model || 'deepseek-chat';
   }
 
-  let spawnCmd = exe;
-  let spawnArgs = args;
-  if (service === 'bing') {
-    const py = findPdf2zhPython();
-    if (py) {
-      spawnCmd = py;
-      spawnArgs = ['-u', '-c', PDF2ZH_WRAPPER_SCRIPT, ...args];
+  function isBingPdfFailureText(text) {
+    const s = String(text || '');
+    return (
+      s.includes('[FolioPrism][bing-auth-failed]') ||
+      s.includes('[FolioPrism][bing-translate-failed]') ||
+      s.includes('Bing auth parse failed') ||
+      s.includes('Bing translation failed') ||
+      s.includes('find_sid') ||
+      /\bHTTP(?:\/\d+(?:\.\d+)?)?\s+(?:401|403|429)\b/i.test(s) ||
+      /\bstatus(?:\s*[:=]|\s+)(?:401|403|429)\b/i.test(s) ||
+      /HTTPError.*(?:401|403|429)/i.test(s) ||
+      /\bToo Many Requests\b/i.test(s) ||
+      /\b403\s+Forbidden\b/i.test(s) ||
+      /\b401\s+Unauthorized\b/i.test(s) ||
+      /\b429\s+Too Many Requests\b/i.test(s)
+    );
+  }
+
+  function hasExplicitBingTag(text) {
+    const s = String(text || '');
+    return (
+      s.includes('[FolioPrism][bing-auth-failed]') ||
+      s.includes('[FolioPrism][bing-translate-failed]')
+    );
+  }
+
+  function isWrapperFailureText(text, code, spawnErr) {
+    if (spawnErr) return true;
+    const s = String(text || '');
+    if (hasExplicitBingTag(s)) return false;
+    if (s.includes('[FolioPrism][wrapper-failed]')) return true;
+    if (s.includes('[FolioPrism][wrapper-patch-skipped]') && code !== 0 && !isBingPdfFailureText(s)) {
+      return true;
     }
+    if (
+      code !== 0 &&
+      !isBingPdfFailureText(s) &&
+      /(?:ImportError|ModuleNotFoundError|AttributeError|SyntaxError|NameError)/.test(s)
+    ) {
+      return true;
+    }
+    return false;
   }
 
-  let child;
-  try {
-    child = cp.spawn(spawnCmd, spawnArgs, { cwd: outDir, env, windowsHide: true });
-  } catch (e) {
-    job.status = 'error';
-    job.error = e.message;
-    job.endedAt = Date.now();
-    activePdfJob = null;
-    return { job: publicJob(job), output: outputUrls(key) };
+  function buildGoogleFallbackArgs(baseArgs) {
+    const src = Array.isArray(baseArgs) ? baseArgs : args;
+    const nextArgs = [];
+    for (let i = 0; i < src.length; i++) {
+      const tok = String(src[i] || '');
+      if (tok === '-s' || tok === '--service') {
+        if (i + 1 < src.length) i++;
+        continue;
+      }
+      if (tok.startsWith('-s=') || tok.startsWith('--service=')) {
+        continue;
+      }
+      nextArgs.push(src[i]);
+    }
+    nextArgs.push('-s', 'google');
+    return nextArgs;
   }
-  job.child = trackChild(child);
-
-  child.stdout.on('data', (d) => pushLog(job, d.toString()));
-  child.stderr.on('data', (d) => pushLog(job, d.toString()));
 
   const timer = setTimeout(() => {
     if (job.status !== 'running') return;
+    job.cancelled = true;
     job.log.push('翻译超时（45 分钟），已终止');
-    killChild(child);
+    killChild(job.child);
   }, 45 * 60 * 1000);
   if (timer.unref) timer.unref();
 
-  child.on('error', (e) => {
+  let usedNativeFallback = false;
+  let usedGoogleFallback = false;
+
+  function finishPdfJobError(msg) {
     clearTimeout(timer);
     job.status = 'error';
-    job.error = '启动 pdf2zh 失败：' + e.message;
+    job.error = msg;
+    job.child = null;
     job.endedAt = Date.now();
-    activePdfJob = null;
-  });
+    if (activePdfJob === job) activePdfJob = null;
+  }
 
-  child.on('close', (code) => {
-    clearTimeout(timer);
-    if (job.status === 'error') return;
-    const urls = outputUrls(key);
-    if (urls.dual || urls.mono) {
-      job.status = 'done';
-      job.progress = 100;
-      job.log.push('翻译完成');
-    } else {
-      job.status = 'error';
+  function spawnPdfChild(cmd, cArgs, phase) {
+    if (job.cancelled || job.status !== 'running') return;
+    let child;
+    try {
+      child = cp.spawn(cmd, cArgs, { cwd: outDir, env, windowsHide: true });
+    } catch (e) {
+      if (phase === 'bing-wrapper' && !usedNativeFallback && exe) {
+        usedNativeFallback = true;
+        job.meta.wrapperFallback = true;
+        job.log.push('[FolioPrism] Bing 包装注入不兼容，已回退原生 pdf2zh 执行');
+        spawnPdfChild(exe, args, 'bing-native');
+        return;
+      }
+      finishPdfJobError('启动 pdf2zh 失败：' + e.message);
+      return;
+    }
+    job.child = trackChild(child);
+
+    let phaseSettled = false;
+    const phaseLog = [];
+    const onData = (d) => {
+      const s = d.toString();
+      pushLog(job, s);
+      for (const line of s.split(/\r\n|\n|\r/)) {
+        if (line.trim()) phaseLog.push(line.slice(0, 500));
+      }
+      if (phaseLog.length > 200) phaseLog.splice(0, phaseLog.length - 200);
+    };
+    if (child.stdout) child.stdout.on('data', onData);
+    if (child.stderr) child.stderr.on('data', onData);
+
+    const onPhaseDone = (code, spawnErr) => {
+      if (phaseSettled) return;
+      phaseSettled = true;
+      if (job.cancelled || job.status !== 'running') {
+        clearTimeout(timer);
+        job.child = null;
+        if (activePdfJob === job) activePdfJob = null;
+        return;
+      }
+
+      const urls = outputUrls(key);
+      if (urls.dual || urls.mono) {
+        clearTimeout(timer);
+        job.status = 'done';
+        job.progress = 100;
+        job.log.push('翻译完成');
+        job.child = null;
+        job.endedAt = Date.now();
+        if (activePdfJob === job) activePdfJob = null;
+        return;
+      }
+
+      const phaseText = phaseLog.join('\n') + (spawnErr ? '\n' + spawnErr.message : '');
+
+      if (
+        phase === 'bing-wrapper' &&
+        !usedNativeFallback &&
+        exe &&
+        isWrapperFailureText(phaseText, code, spawnErr)
+      ) {
+        usedNativeFallback = true;
+        job.meta.wrapperFallback = true;
+        job.log.push('[FolioPrism] Bing 包装注入不兼容，已回退原生 pdf2zh 执行');
+        spawnPdfChild(exe, args, 'bing-native');
+        return;
+      }
+
+      if (
+        service === 'bing' &&
+        (phase === 'bing-wrapper' || phase === 'bing-native') &&
+        !usedGoogleFallback &&
+        isBingPdfFailureText(phaseText)
+      ) {
+        usedGoogleFallback = true;
+        job.meta.fallbackService = 'google';
+        job.log.push('[FolioPrism] Bing 网页翻译鉴权或请求失败，已自动切换 Google 免费翻译重试');
+        spawnPdfChild(exe, buildGoogleFallbackArgs(args), 'google-fallback');
+        return;
+      }
+
       const tail = job.log.slice(-8).join('\n');
-      job.error =
+      if (spawnErr) {
+        finishPdfJobError('启动 pdf2zh 失败：' + spawnErr.message + (tail ? '\n' + tail : ''));
+        return;
+      }
+      if (service === 'bing' && (usedGoogleFallback || isBingPdfFailureText(phaseText))) {
+        const reasonLine = usedGoogleFallback
+          ? 'Bing 网页翻译鉴权或请求失败，自动切换 Google 免费翻译重试后仍未生成输出 PDF。'
+          : 'Bing 网页翻译鉴权或请求失败，PDF 翻译未能生成输出文件。';
+        finishPdfJobError(
+          reasonLine +
+            '\n建议：请打开右上角「翻译设置」将服务切换为 Google 或 OpenAI 兼容接口后重试。' +
+            '\n说明：此失败已隔离，正文双语翻译、TTS 朗读与其它文档阅读功能不受影响。' +
+            (tail ? '\n' + tail : '')
+        );
+        return;
+      }
+      finishPdfJobError(
         code === 0
           ? 'pdf2zh 结束了，但没有找到输出 PDF。\n' + tail
-          : 'pdf2zh 退出码 ' + code + '\n' + tail;
-    }
-    job.endedAt = Date.now();
-    activePdfJob = null;
-  });
+          : 'pdf2zh 退出码 ' + code + '\n' + tail
+      );
+    };
+
+    child.on('error', (e) => onPhaseDone(null, e));
+    child.on('close', (code) => onPhaseDone(code, null));
+  }
+
+  const py = service === 'bing' ? findPdf2zhPython() : '';
+  if (service === 'bing' && py) {
+    spawnPdfChild(py, ['-u', '-c', PDF2ZH_WRAPPER_SCRIPT, ...args], 'bing-wrapper');
+  } else {
+    spawnPdfChild(exe, args, service === 'bing' ? 'bing-native' : 'direct');
+  }
 
   return { job: publicJob(job), output: outputUrls(key) };
 }
 
 /* ------------------------------------------------------------------ */
-/* 引擎安装（uv tool install pdf2zh）                                    */
+/* 引擎安装（uv tool install pdf2zh / edge-tts 独立解耦流程）           */
 /* ------------------------------------------------------------------ */
 
-function startInstall() {
+const VALID_INSTALL_TARGETS = new Set(['all', 'pdf2zh', 'edge-tts']);
+
+function startInstall(opts) {
+  if (opts !== undefined && opts !== null && (typeof opts !== 'object' || Array.isArray(opts))) {
+    throw Object.assign(new Error('无效的安装参数'), { code: 'invalid-target' });
+  }
+  const o = opts || {};
+  let target;
+  if (o.target === undefined) {
+    target = 'all';
+  } else if (typeof o.target === 'string' && VALID_INSTALL_TARGETS.has(o.target)) {
+    target = o.target;
+  } else {
+    throw Object.assign(new Error('不支持的安装目标：' + String(o.target)), {
+      code: 'invalid-target',
+    });
+  }
+
   if (activeInstallJob && activeInstallJob.status === 'running') {
-    return { job: publicJob(activeInstallJob) };
+    throw Object.assign(new Error('已有安装任务正在运行，请等待完成'), {
+      code: 'install-busy',
+      job: publicJob(activeInstallJob),
+    });
   }
   const uv = findUv();
   if (!uv) {
@@ -3376,9 +3606,20 @@ function startInstall() {
     );
   }
 
-  const job = createJob('install', { uv });
+  const wantPdf2zh = target === 'all' || target === 'pdf2zh';
+  const wantEdgeTts = target === 'all' || target === 'edge-tts';
+
+  const job = createJob('install', {
+    uv,
+    target,
+    partial: false,
+    results: {
+      pdf2zh: { requested: wantPdf2zh, ok: false, path: '', error: '' },
+      edgeTts: { requested: wantEdgeTts, ok: false, path: '', error: '' },
+    },
+  });
   activeInstallJob = job;
-  job.log.push('使用 uv：' + uv);
+  job.log.push('使用 uv：' + uv + '（目标：' + target + '）');
 
   const env = Object.assign({}, process.env, {
     UV_DEFAULT_INDEX: config.install.indexUrl || 'https://pypi.tuna.tsinghua.edu.cn/simple',
@@ -3386,101 +3627,262 @@ function startInstall() {
     PYTHONUTF8: '1',
   });
 
-  // pdf2zh 的两个依赖没有锁版本，最新版会破坏导入（2026-11 实测）：
-  //   tencentcloud-sdk-python-tmt 3.1+ 删掉了 TextTranslateRequest
-  //   bitstring 5.x 删掉了 BitStream
-  // 所以装完 pdf2zh 后再把这两个钉回可用版本。
-  const steps = [
-    { label: '安装 pdf2zh', args: ['tool', 'install', '--python', '3.12', '--force', 'pdf2zh'] },
-  ];
-  // 第一步装完后这个解释器才会存在，所以路径现在就拼好、步骤照常排进去
-  steps.push({
-    label: '修正依赖版本',
-    args: [
-      'pip',
-      'install',
-      '--python',
-      toolPythonPath(),
-      'tencentcloud-sdk-python-tmt<3.1',
-      'bitstring<4.2',
-    ],
-  });
-  // 语音引擎装失败不影响 PDF 翻译，前端会自动退回浏览器朗读
-  steps.push({
-    label: '安装语音引擎 edge-tts',
-    args: ['tool', 'install', '--python', '3.12', '--force', 'edge-tts'],
-    optional: true,
-  });
+  let timedOut = false;
+  let pdf2zhDone = false;
+  let edgeTtsDone = false;
+  let pdf2zhErr = '';
+  let edgeTtsErr = '';
 
   const timer = setTimeout(() => {
     if (job.status !== 'running') return;
+    timedOut = true;
     job.log.push('安装超时（20 分钟），已终止');
     killChild(job.child);
   }, 20 * 60 * 1000);
   if (timer.unref) timer.unref();
 
-  function finish() {
-    clearTimeout(timer);
-    invalidateToolCache();
-    brokenWorkerPythons.clear();
-    workerPreReadyFailures.clear();
-    const engine = engineInfo();
-    if (engine.available) {
-      job.status = 'done';
-      job.progress = 100;
-      job.log.push('安装完成：' + engine.path);
-      if (engine.tts && engine.tts.available) warmTtsWorker();
-    } else {
-      job.status = 'error';
-      job.error = '安装结束，但仍未找到 pdf2zh\n' + job.log.slice(-8).join('\n');
-    }
-    job.endedAt = Date.now();
-    activeInstallJob = null;
-  }
-
-  function fail(msg) {
-    clearTimeout(timer);
-    invalidateToolCache();
-    job.status = 'error';
-    job.error = msg + '\n' + job.log.slice(-8).join('\n');
-    job.endedAt = Date.now();
-    activeInstallJob = null;
-  }
-
-  function runStep(idx) {
-    if (idx >= steps.length) {
-      finish();
+  function runSingleStep(label, args, done) {
+    let stepSettled = false;
+    const settle = (errMsg) => {
+      if (stepSettled) return;
+      stepSettled = true;
+      done(errMsg || '');
+    };
+    if (timedOut || job.aborted) {
+      settle(timedOut ? '安装超时' : '安装已终止');
       return;
     }
-    const step = steps[idx];
-    job.log.push('> uv ' + step.args.join(' '));
+    job.log.push('> uv ' + args.join(' '));
     let child;
     try {
-      child = cp.spawn(uv, step.args, { env, windowsHide: true });
+      child = cp.spawn(uv, args, { env, windowsHide: true });
     } catch (e) {
-      fail('启动 uv 失败：' + e.message);
+      settle('启动 uv 失败：' + e.message);
       return;
     }
     job.child = trackChild(child);
-    child.stdout.on('data', (d) => pushLog(job, d.toString()));
-    child.stderr.on('data', (d) => pushLog(job, d.toString()));
-    child.on('error', (e) => fail(step.label + '失败：' + e.message));
+    if (child.stdout) child.stdout.on('data', (d) => pushLog(job, d.toString()));
+    if (child.stderr) child.stderr.on('data', (d) => pushLog(job, d.toString()));
+    child.on('error', (e) => settle(label + '失败：' + e.message));
     child.on('close', (code) => {
-      if (job.status !== 'running') return;
-      if (code !== 0) {
-        if (step.optional) {
-          job.log.push('（可跳过）' + step.label + '失败，语音会自动退回浏览器朗读');
-          runStep(idx + 1);
-          return;
-        }
-        fail(step.label + '失败（退出码 ' + code + '）');
-        return;
-      }
-      runStep(idx + 1);
+      settle(code === 0 ? '' : label + '失败（退出码 ' + code + '）');
     });
   }
 
-  runStep(0);
+  // pdf2zh 的两个依赖没有锁版本，最新版会破坏导入（2026-11 实测）：
+  //   tencentcloud-sdk-python-tmt 3.1+ 删掉了 TextTranslateRequest
+  //   bitstring 5.x 删掉了 BitStream
+  // 所以装完 pdf2zh 后再把这两个钉回可用版本；若 pdf2zh 失败则跳过此步，不阻断 edge-tts。
+  function runPdf2zhGroup(next) {
+    if (!wantPdf2zh || timedOut || job.aborted) {
+      next();
+      return;
+    }
+    runSingleStep(
+      '安装 pdf2zh',
+      ['tool', 'install', '--python', '3.12', '--force', 'pdf2zh'],
+      (err) => {
+        if (timedOut || job.aborted) {
+          if (err) pdf2zhErr = err;
+          next();
+          return;
+        }
+        if (err) {
+          pdf2zhErr = err;
+          pdf2zhDone = true;
+          if (wantEdgeTts) {
+            job.log.push('pdf2zh 安装失败，将继续安装语音引擎 edge-tts');
+          }
+          next();
+          return;
+        }
+        invalidateToolCache();
+        const py = findPdf2zhPython() || toolPythonPath();
+        runSingleStep(
+          '修正依赖版本',
+          [
+            'pip',
+            'install',
+            '--python',
+            py,
+            'tencentcloud-sdk-python-tmt<3.1',
+            'bitstring<4.2',
+          ],
+          (err2) => {
+            if (err2) {
+              pdf2zhErr = err2;
+              if (wantEdgeTts && !timedOut && !job.aborted) {
+                job.log.push('pdf2zh 依赖修正失败，将继续安装语音引擎 edge-tts');
+              }
+            }
+            if (!timedOut && !job.aborted) {
+              pdf2zhDone = true;
+            }
+            next();
+          }
+        );
+      }
+    );
+  }
+
+  function runEdgeTtsGroup(next) {
+    if (!wantEdgeTts || timedOut || job.aborted) {
+      next();
+      return;
+    }
+    runSingleStep(
+      '安装语音引擎 edge-tts',
+      ['tool', 'install', '--python', '3.12', '--force', 'edge-tts'],
+      (err) => {
+        if (err) edgeTtsErr = err;
+        if (!timedOut && !job.aborted) {
+          edgeTtsDone = true;
+        }
+        next();
+      }
+    );
+  }
+
+  function finish() {
+    try {
+      invalidateToolCache();
+      brokenWorkerPythons.clear();
+      workerPreReadyFailures.clear();
+      const engine = engineInfo();
+
+      if (wantPdf2zh) {
+        if (!pdf2zhDone && timedOut) {
+          job.meta.results.pdf2zh = {
+            requested: true,
+            ok: false,
+            path: '',
+            error: pdf2zhErr || '安装超时',
+          };
+        } else if (!pdf2zhDone && job.aborted) {
+          job.meta.results.pdf2zh = {
+            requested: true,
+            ok: false,
+            path: '',
+            error: pdf2zhErr || '安装已终止',
+          };
+        } else if (pdf2zhErr) {
+          job.meta.results.pdf2zh = {
+            requested: true,
+            ok: false,
+            path: '',
+            error: pdf2zhErr,
+          };
+        } else if (engine.available) {
+          job.meta.results.pdf2zh = {
+            requested: true,
+            ok: true,
+            path: engine.path,
+            error: '',
+          };
+        } else {
+          job.meta.results.pdf2zh = {
+            requested: true,
+            ok: false,
+            path: '',
+            error: '安装结束，但仍未找到 pdf2zh',
+          };
+        }
+      }
+
+      if (wantEdgeTts) {
+        if (!edgeTtsDone && timedOut) {
+          job.meta.results.edgeTts = {
+            requested: true,
+            ok: false,
+            path: '',
+            error: edgeTtsErr || '安装超时',
+          };
+        } else if (!edgeTtsDone && job.aborted) {
+          job.meta.results.edgeTts = {
+            requested: true,
+            ok: false,
+            path: '',
+            error: edgeTtsErr || '安装已终止',
+          };
+        } else if (edgeTtsErr) {
+          job.meta.results.edgeTts = {
+            requested: true,
+            ok: false,
+            path: '',
+            error: edgeTtsErr,
+          };
+        } else if (engine.tts && engine.tts.available) {
+          job.meta.results.edgeTts = {
+            requested: true,
+            ok: true,
+            path: engine.tts.path,
+            error: '',
+          };
+        } else {
+          job.meta.results.edgeTts = {
+            requested: true,
+            ok: false,
+            path: '',
+            error: '安装结束，但仍未找到 edge-tts',
+          };
+        }
+      }
+
+      job.meta.partial =
+        target === 'all' &&
+        job.meta.results.pdf2zh.ok !== job.meta.results.edgeTts.ok;
+
+      if (engine.tts && engine.tts.available) {
+        try {
+          Promise.resolve(warmTtsWorker()).catch(() => {});
+        } catch (_) {}
+      }
+
+      const allOk =
+        (!wantPdf2zh || job.meta.results.pdf2zh.ok) &&
+        (!wantEdgeTts || job.meta.results.edgeTts.ok);
+
+      if (allOk) {
+        job.status = 'done';
+        job.progress = 100;
+        const donePaths = [];
+        if (wantPdf2zh && job.meta.results.pdf2zh.path) donePaths.push(job.meta.results.pdf2zh.path);
+        if (wantEdgeTts && job.meta.results.edgeTts.path) donePaths.push(job.meta.results.edgeTts.path);
+        job.log.push('安装完成：' + (donePaths.join('；') || target));
+      } else {
+        const failMsgs = [];
+        if (wantPdf2zh && !job.meta.results.pdf2zh.ok) {
+          failMsgs.push('pdf2zh：' + job.meta.results.pdf2zh.error);
+        }
+        if (wantEdgeTts && !job.meta.results.edgeTts.ok) {
+          failMsgs.push('edge-tts：' + job.meta.results.edgeTts.error);
+        }
+        let summary = failMsgs.join('；') || '安装失败';
+        if (job.meta.partial) {
+          const okLabel = job.meta.results.edgeTts.ok ? 'edge-tts' : 'pdf2zh';
+          summary = '部分安装失败（' + okLabel + ' 已就绪）：' + summary;
+        }
+        job.status = 'error';
+        job.error = summary + '\n' + job.log.slice(-8).join('\n');
+      }
+      job.endedAt = Date.now();
+    } finally {
+      clearTimeout(timer);
+      job.child = null;
+      if (activeInstallJob === job) activeInstallJob = null;
+    }
+  }
+
+  try {
+    runPdf2zhGroup(() => runEdgeTtsGroup(finish));
+  } catch (e) {
+    clearTimeout(timer);
+    job.child = null;
+    if (activeInstallJob === job) activeInstallJob = null;
+    job.status = 'error';
+    job.error = '安装调度异常：' + ((e && e.message) || String(e));
+    job.endedAt = Date.now();
+  }
   return { job: publicJob(job) };
 }
 

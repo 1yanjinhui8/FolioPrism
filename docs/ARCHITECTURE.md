@@ -11,6 +11,7 @@ src/
   server/index.js      本地 HTTP 服务：鉴权、静态资源、文件浏览、Range、翻译/TTS/PDF 接口
   translator/index.js  翻译（Bing/Google/OpenAI）、查词、Edge TTS、pdf2zh、缓存清理、uv 安装
   shared/formats.js    前后端共享的格式注册表（UMD：Node require 与浏览器 <script> 同一份）
+  shared/pdf_layout.js PDF 版面重构引擎（UMD：多栏 X-Y Cut、首字下沉、断词拼接，供前端流式阅读与单测复用）
   renderer/            纯前端，无构建步骤
     index.html
     app.js             六种渲染器 + 双语引擎 + 朗读 + 查找 + 灯箱
@@ -25,9 +26,11 @@ main ──▶ server ──▶ translator
   │         │
   └─────────┴──▶ shared/formats
 renderer ──(HTTP / IPC)──▶ server / main
+  │
+  └──(/shared/*.js)──▶ shared/formats, shared/pdf_layout
 ```
 
-`renderer` 不 `require` 任何 Node 模块，只通过 HTTP 接口和 `window.readerNative` 与后端通信；`shared/formats.js` 是唯一同时被两侧加载的代码，它刻意写成 UMD，Node 侧 `require`，浏览器侧由服务端 `/shared/formats.js` 路由提供。
+`renderer` 不 `require` 任何 Node 模块，只通过 HTTP 接口和 `window.readerNative` 与后端通信；`shared/` 下的共享模块（`shared/formats.js`、`shared/pdf_layout.js`）均刻意写成 UMD，Node 侧通过 `require` 加载（如主进程、服务端与单元测试），浏览器侧由服务端 `/shared/<path>` 路由提供并经 `<script>` 加载。
 
 ## 运行方式
 

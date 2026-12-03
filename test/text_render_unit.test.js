@@ -43,7 +43,7 @@ function httpGet(port, urlPath) {
 
 function parseAttrMap(raw) {
   const attrs = {};
-  const re = /([A-Za-z0-9_-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
+  const re = /([A-Za-z0-9_:-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
   let m;
   while ((m = re.exec(raw)) !== null) {
     attrs[m[1].toLowerCase()] = m[2] != null ? m[2] : m[3] != null ? m[3] : m[4] != null ? m[4] : '';
@@ -60,53 +60,39 @@ function decodeBasicEntities(s) {
     .replace(/&amp;/g, '&');
 }
 
+function escapeMockHtml(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function escapeMockAttr(s) {
+  return escapeMockHtml(s).replace(/"/g, '&quot;');
+}
+
 function createDomHarness(opts) {
   const o = opts || {};
   const formatsCode = fs.readFileSync(path.join(ROOT_DIR, 'src', 'shared', 'formats.js'), 'utf8');
   const code = fs.readFileSync(path.join(ROOT_DIR, 'src', 'renderer', 'app.js'), 'utf8');
   const hljsCalls = [];
+  const dictCalls = [];
+  const translateRequests = [];
+  const audioInstances = [];
+  const VOID_TAGS = new Set([
+    'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr',
+  ]);
 
-  class MockElement {
-    constructor(tag, id) {
-      this.tagName = String(tag || 'DIV').toUpperCase();
-      this.id = id || '';
+  class MockTextNode {
+    constructor(text) {
+      this.nodeType = 3;
+      this.nodeValue = String(text == null ? '' : text);
       this.parentNode = null;
-      this.childNodes = [];
-      this._text = '';
-      this._classSet = new Set();
-      this.style = {};
-      this.dataset = {};
-      this.listeners = {};
-      this.hidden = false;
-      this.value = '';
-      this.title = '';
-      this.disabled = false;
-      this.options = [];
-      this.attributes = {};
-      this.classList = {
-        add: (...cls) => cls.forEach((c) => c && this._classSet.add(c)),
-        remove: (...cls) => cls.forEach((c) => this._classSet.delete(c)),
-        contains: (c) => this._classSet.has(c),
-        toggle: (c, f) => {
-          if (f === undefined) {
-            if (this._classSet.has(c)) this._classSet.delete(c);
-            else this._classSet.add(c);
-          } else if (f) this._classSet.add(c);
-          else this._classSet.delete(c);
-        },
-      };
     }
-    get className() {
-      return Array.from(this._classSet).join(' ');
-    }
-    set className(val) {
-      this._classSet = new Set(String(val || '').split(/\s+/).filter(Boolean));
-    }
-    get children() {
-      return this.childNodes;
-    }
+    get textContent() { return this.nodeValue; }
+    set textContent(v) { this.nodeValue = String(v == null ? '' : v); }
     get parentElement() {
-      return this.parentNode;
+      return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null;
     }
     get nextSibling() {
       if (!this.parentNode) return null;
@@ -114,16 +100,186 @@ function createDomHarness(opts) {
       const idx = list.indexOf(this);
       return idx >= 0 && idx + 1 < list.length ? list[idx + 1] : null;
     }
+    get previousSibling() {
+      if (!this.parentNode) return null;
+      const list = this.parentNode.childNodes;
+      const idx = list.indexOf(this);
+      return idx > 0 ? list[idx - 1] : null;
+    }
+    remove() {
+      if (!this.parentNode) return;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
+      this.parentNode = null;
+    }
+    cloneNode() { return new MockTextNode(this.nodeValue); }
+  }
+
+  class MockFragment {
+    constructor() {
+      this.nodeType = 11;
+      this.childNodes = [];
+    }
+    get textContent() { return this.childNodes.map((c) => c.textContent).join(''); }
+    appendChild(child) {
+      if (!child) return child;
+      if (child.nodeType === 11) {
+        for (const sub of child.childNodes.slice()) this.appendChild(sub);
+        return child;
+      }
+      if (child.parentNode) child.remove();
+      child.parentNode = null;
+      this.childNodes.push(child);
+      return child;
+    }
+  }
+
+  class MockElement {
+    constructor(tag, id) {
+      this.nodeType = 1;
+      this.tagName = String(tag || 'DIV').toUpperCase();
+      if (this.tagName === 'IMG') this.complete = true;
+      this._id = id || '';
+      this.parentNode = null;
+      this.childNodes = [];
+      this._classSet = new Set();
+      this._attrMap = new Map();
+      if (this._id) this._attrMap.set('id', this._id);
+      this.style = {};
+      this.dataset = {};
+      this.listeners = {};
+      this.hidden = false;
+      this.value = '';
+      this.title = '';
+      this.options = [];
+      this.offsetWidth = 160;
+      this.offsetHeight = 60;
+      const syncClassAttr = () => {
+        if (this._classSet.size) this._attrMap.set('class', Array.from(this._classSet).join(' '));
+        else this._attrMap.delete('class');
+      };
+      this.classList = {
+        add: (...cls) => {
+          cls.forEach((c) => c && this._classSet.add(c));
+          syncClassAttr();
+        },
+        remove: (...cls) => {
+          cls.forEach((c) => this._classSet.delete(c));
+          syncClassAttr();
+        },
+        contains: (c) => this._classSet.has(c),
+        toggle: (c, f) => {
+          if (f === undefined) {
+            if (this._classSet.has(c)) this._classSet.delete(c);
+            else this._classSet.add(c);
+          } else if (f) this._classSet.add(c);
+          else this._classSet.delete(c);
+          syncClassAttr();
+        },
+      };
+    }
+    get localName() {
+      return this.tagName.toLowerCase();
+    }
+    get id() {
+      return this._id;
+    }
+    set id(v) {
+      this._id = String(v == null ? '' : v);
+      if (this._id) this._attrMap.set('id', this._id);
+      else this._attrMap.delete('id');
+    }
+    get className() {
+      return Array.from(this._classSet).join(' ');
+    }
+    set className(val) {
+      this._classSet = new Set(String(val || '').split(/\s+/).filter(Boolean));
+      if (this._classSet.size) this._attrMap.set('class', Array.from(this._classSet).join(' '));
+      else this._attrMap.delete('class');
+    }
+    get type() {
+      return this._attrMap.get('type') || '';
+    }
+    set type(v) {
+      this.setAttribute('type', v);
+    }
+    get disabled() {
+      return this._attrMap.has('disabled');
+    }
+    set disabled(v) {
+      if (v) this._attrMap.set('disabled', '');
+      else this._attrMap.delete('disabled');
+    }
+    get checked() {
+      return this._attrMap.has('checked');
+    }
+    set checked(v) {
+      if (v) this._attrMap.set('checked', '');
+      else this._attrMap.delete('checked');
+    }
+    get src() {
+      return this._attrMap.get('src') || '';
+    }
+    set src(v) {
+      this.setAttribute('src', v);
+    }
+    get href() {
+      return this._attrMap.get('href') || '';
+    }
+    set href(v) {
+      this.setAttribute('href', v);
+    }
+    get alt() {
+      return this._attrMap.get('alt') || '';
+    }
+    set alt(v) {
+      this.setAttribute('alt', v);
+    }
+    get attributes() {
+      return Array.from(this._attrMap.entries(), ([name, value]) => ({ name, value }));
+    }
+    get children() {
+      return this.childNodes.filter((c) => c.nodeType === 1);
+    }
+    get parentElement() {
+      return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null;
+    }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const list = this.parentNode.childNodes;
+      const idx = list.indexOf(this);
+      return idx >= 0 && idx + 1 < list.length ? list[idx + 1] : null;
+    }
+    get previousSibling() {
+      if (!this.parentNode) return null;
+      const list = this.parentNode.childNodes;
+      const idx = list.indexOf(this);
+      return idx > 0 ? list[idx - 1] : null;
+    }
+    get nextElementSibling() {
+      let cur = this.nextSibling;
+      while (cur && cur.nodeType !== 1) cur = cur.nextSibling;
+      return cur || null;
+    }
+    get previousElementSibling() {
+      let cur = this.previousSibling;
+      while (cur && cur.nodeType !== 1) cur = cur.previousSibling;
+      return cur || null;
+    }
     get firstChild() {
       return this.childNodes[0] || null;
     }
     get textContent() {
-      if (this.childNodes.length) return this.childNodes.map((c) => c.textContent).join('');
-      return this._text;
+      return this.childNodes.map((c) => c.textContent).join('');
     }
     set textContent(v) {
+      const str = String(v == null ? '' : v);
       this.childNodes = [];
-      this._text = String(v == null ? '' : v);
+      if (str) {
+        const tn = new MockTextNode(str);
+        tn.parentNode = this;
+        this.childNodes.push(tn);
+      }
     }
     get innerText() {
       return this.textContent;
@@ -133,15 +289,34 @@ function createDomHarness(opts) {
     }
     get innerHTML() {
       return this.childNodes
-        .map((c) => `<${c.tagName.toLowerCase()} class="${c.className}">${c.innerHTML}</${c.tagName.toLowerCase()}>`)
-        .join('') || this._text;
+        .map((c) => {
+          if (c.nodeType === 3) return escapeMockHtml(c.nodeValue);
+          if (c.nodeType !== 1) return '';
+          const tag = c.tagName.toLowerCase();
+          const attrs = [];
+          for (const [k, v] of c._attrMap.entries()) {
+            if ((k === 'disabled' || k === 'checked') && v === '') {
+              attrs.push(k);
+            } else {
+              attrs.push(k + '="' + escapeMockAttr(v) + '"');
+            }
+          }
+          const attrStr = attrs.length ? ' ' + attrs.join(' ') : '';
+          if (VOID_TAGS.has(tag)) return `<${tag}${attrStr}>`;
+          return `<${tag}${attrStr}>${c.innerHTML}</${tag}>`;
+        })
+        .join('');
     }
     set innerHTML(html) {
       this.childNodes = [];
-      this._text = '';
       parseFragmentInto(this, String(html || ''));
     }
     appendChild(child) {
+      if (!child) return child;
+      if (child.nodeType === 11) {
+        for (const sub of child.childNodes.slice()) this.appendChild(sub);
+        return child;
+      }
       if (child.parentNode) child.remove();
       child.parentNode = this;
       this.childNodes.push(child);
@@ -149,14 +324,33 @@ function createDomHarness(opts) {
     }
     insertBefore(newNode, refNode) {
       if (!refNode) return this.appendChild(newNode);
+      if (newNode && newNode.nodeType === 11) {
+        for (const sub of newNode.childNodes.slice()) this.insertBefore(sub, refNode);
+        return newNode;
+      }
       const idx = this.childNodes.indexOf(refNode);
       if (idx < 0) return this.appendChild(newNode);
       if (newNode.parentNode) newNode.remove();
       newNode.parentNode = this;
-      // refNode 可能因 newNode 在同一父节点前移而调整位置
       const nextIdx = this.childNodes.indexOf(refNode);
       this.childNodes.splice(nextIdx >= 0 ? nextIdx : this.childNodes.length, 0, newNode);
       return newNode;
+    }
+    replaceChild(newChild, oldChild) {
+      if (!oldChild || oldChild.parentNode !== this) return newChild;
+      this.insertBefore(newChild, oldChild);
+      oldChild.remove();
+      return oldChild;
+    }
+    replaceWith(...nodes) {
+      if (!this.parentNode) return;
+      const parent = this.parentNode;
+      const frag = new MockFragment();
+      for (const n of nodes) {
+        frag.appendChild(typeof n === 'string' ? new MockTextNode(n) : n);
+      }
+      parent.insertBefore(frag, this);
+      this.remove();
     }
     remove() {
       if (!this.parentNode) return;
@@ -173,26 +367,34 @@ function createDomHarness(opts) {
     click() {
       this.dispatchEvent({ type: 'click', preventDefault() {}, stopPropagation() {} });
     }
+    focus() {}
+    select() {}
     setAttribute(k, v) {
-      this.attributes[k] = String(v);
-      if (k === 'id') this.id = String(v);
-      if (k === 'class') this.className = String(v);
+      const key = String(k).toLowerCase();
+      const val = String(v);
+      this._attrMap.set(key, val);
+      if (key === 'id') this._id = val;
+      else if (key === 'class') this._classSet = new Set(val.split(/\s+/).filter(Boolean));
     }
     getAttribute(k) {
-      if (k === 'id') return this.id || null;
-      if (k === 'class') return this.className || null;
-      return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+      const key = String(k).toLowerCase();
+      if (key === 'id') return this._id || null;
+      if (key === 'class') return this.className || null;
+      return this._attrMap.has(key) ? this._attrMap.get(key) : null;
     }
     hasAttribute(k) {
-      return this.getAttribute(k) !== null;
+      return this._attrMap.has(String(k).toLowerCase());
     }
     removeAttribute(k) {
-      delete this.attributes[k];
+      const key = String(k).toLowerCase();
+      this._attrMap.delete(key);
+      if (key === 'id') this._id = '';
+      if (key === 'class') this._classSet = new Set();
     }
     cloneNode(deep) {
-      const c = new MockElement(this.tagName, this.id);
-      c.className = this.className;
-      c._text = this._text;
+      const c = new MockElement(this.tagName, this._id);
+      for (const [k, v] of this._attrMap.entries()) c.setAttribute(k, v);
+      c.dataset = Object.assign({}, this.dataset);
       if (deep) {
         for (const ch of this.childNodes) c.appendChild(ch.cloneNode(true));
       }
@@ -202,7 +404,7 @@ function createDomHarness(opts) {
       const parts = String(selList).split(',').map((s) => s.trim()).filter(Boolean);
       let cur = this;
       while (cur) {
-        if (parts.some((p) => matchSimpleSelector(cur, p))) return cur;
+        if (cur.nodeType === 1 && parts.some((p) => matchSimpleSelector(cur, p))) return cur;
         cur = cur.parentNode;
       }
       return null;
@@ -212,20 +414,10 @@ function createDomHarness(opts) {
       const seen = new Set();
       const parts = String(selList).split(',').map((s) => s.trim()).filter(Boolean);
       for (const part of parts) {
-        if (part.startsWith(':scope > ')) {
-          const childSel = part.slice(':scope > '.length).trim();
-          for (const ch of this.childNodes) {
-            if (matchSimpleSelector(ch, childSel) && !seen.has(ch)) {
-              seen.add(ch);
-              out.push(ch);
-            }
-          }
-          continue;
-        }
-        const tokens = part.split(/\s+/).filter(Boolean);
+        const items = parseSelectorItems(part);
         walk(this, (node) => {
-          if (node === this) return;
-          if (matchDescendantChain(node, tokens, this) && !seen.has(node)) {
+          if (node === this || node.nodeType !== 1) return;
+          if (matchSelectorItems(node, items, items.length - 1, this) && !seen.has(node)) {
             seen.add(node);
             out.push(node);
           }
@@ -237,7 +429,7 @@ function createDomHarness(opts) {
       return this.querySelectorAll(sel)[0] || null;
     }
     getBoundingClientRect() {
-      return { top: 100, bottom: 150 };
+      return { top: 100, bottom: 150, left: 10, right: 200, width: 190, height: 50 };
     }
     scrollIntoView() {}
   }
@@ -245,13 +437,19 @@ function createDomHarness(opts) {
   function walk(root, fn) {
     for (const ch of root.childNodes) {
       fn(ch);
-      walk(ch, fn);
+      if (ch.nodeType === 1) walk(ch, fn);
     }
   }
 
   function matchSimpleSelector(el, sel) {
-    if (!el || !sel) return false;
+    if (!el || el.nodeType !== 1 || !sel) return false;
     let rest = sel;
+    const attrs = [];
+    rest = rest.replace(/\[([A-Za-z0-9_:-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]/g, (_, name, v1, v2, v3) => {
+      const val = v1 != null ? v1 : v2 != null ? v2 : v3 != null ? v3 : null;
+      attrs.push({ name: name.toLowerCase(), val });
+      return '';
+    });
     const idMatch = /#([A-Za-z0-9_-]+)/.exec(rest);
     if (idMatch) {
       if (el.id !== idMatch[1]) return false;
@@ -267,35 +465,76 @@ function createDomHarness(opts) {
     for (const cls of classes) {
       if (!el._classSet.has(cls)) return false;
     }
+    for (const a of attrs) {
+      if (!el.hasAttribute(a.name)) return false;
+      if (a.val !== null && el.getAttribute(a.name) !== a.val) return false;
+    }
     return true;
   }
 
-  function matchDescendantChain(node, tokens, scopeRoot) {
-    if (!tokens.length || !matchSimpleSelector(node, tokens[tokens.length - 1])) return false;
-    let ti = tokens.length - 2;
+  function parseSelectorItems(part) {
+    const tokens = part.replace(/\s*([>+])\s*/g, ' $1 ').trim().split(/\s+/).filter(Boolean);
+    const items = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const t = tokens[i];
+      if (t === '>' || t === '+') {
+        items.push(t);
+      } else {
+        if (items.length && items[items.length - 1] !== '>' && items[items.length - 1] !== '+') {
+          items.push(' ');
+        }
+        items.push(t);
+      }
+    }
+    return items;
+  }
+
+  function matchSelectorItems(node, items, idx, scopeRoot) {
+    if (idx < 0) return true;
+    const sel = items[idx];
+    if (sel === ':scope') return node === scopeRoot && idx === 0;
+    if (!matchSimpleSelector(node, sel)) return false;
+    if (idx === 0) return true;
+    const comb = items[idx - 1];
+    if (comb === '>') {
+      return !!node.parentNode && matchSelectorItems(node.parentNode, items, idx - 2, scopeRoot);
+    }
+    if (comb === '+') {
+      const prev = node.previousElementSibling;
+      return !!prev && matchSelectorItems(prev, items, idx - 2, scopeRoot);
+    }
     let cur = node.parentNode;
-    while (ti >= 0 && cur) {
-      if (matchSimpleSelector(cur, tokens[ti])) ti--;
+    while (cur) {
+      if (matchSelectorItems(cur, items, idx - 2, scopeRoot)) return true;
       if (cur === scopeRoot) break;
       cur = cur.parentNode;
     }
-    return ti < 0;
+    return false;
   }
 
   function parseFragmentInto(root, html) {
     const stack = [root];
-    const tokenRe = /<\/?([A-Za-z][A-Za-z0-9]*)\b([^>]*)>|([^<]+)/g;
+    const tokenRe = /<!--[\s\S]*?-->|<(script|style)\b([^>]*)>([\s\S]*?)<\/\1\s*>|<\/?([A-Za-z][A-Za-z0-9]*)\b([^>]*)>|([^<]+)/gi;
     let m;
     while ((m = tokenRe.exec(html)) !== null) {
       const top = stack[stack.length - 1];
-      if (m[3] != null) {
-        const txt = decodeBasicEntities(m[3]);
-        if (!top.childNodes.length) top._text += txt;
+      if (m[0].startsWith('<!--')) continue;
+      if (m[1]) {
+        const rawEl = new MockElement(m[1]);
+        const attrs = parseAttrMap(m[2] || '');
+        for (const [k, v] of Object.entries(attrs)) rawEl.setAttribute(k, v);
+        if (m[3]) rawEl.appendChild(new MockTextNode(m[3]));
+        top.appendChild(rawEl);
+        continue;
+      }
+      if (m[6] != null) {
+        const txt = decodeBasicEntities(m[6]);
+        if (txt) top.appendChild(new MockTextNode(txt));
         continue;
       }
       const full = m[0];
-      const tag = m[1];
-      const rawAttrs = m[2] || '';
+      const tag = m[4];
+      const rawAttrs = m[5] || '';
       if (full.startsWith('</')) {
         for (let i = stack.length - 1; i >= 1; i--) {
           if (stack[i].tagName === tag.toUpperCase()) {
@@ -309,7 +548,7 @@ function createDomHarness(opts) {
       const attrs = parseAttrMap(rawAttrs);
       for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
       top.appendChild(el);
-      if (!/\/\s*>$/.test(full) && !/^(br|hr|img|input)$/i.test(tag)) {
+      if (!/\/\s*>$/.test(full) && !VOID_TAGS.has(tag.toLowerCase())) {
         stack.push(el);
       }
     }
@@ -329,7 +568,34 @@ function createDomHarness(opts) {
     recent: new MockElement('DIV', 'recent'),
     continue: new MockElement('DIV', 'continue'),
     'font-label': new MockElement('SPAN', 'font-label'),
+    'btn-bilingual': new MockElement('BUTTON', 'btn-bilingual'),
+    'btn-read': new MockElement('BUTTON', 'btn-read'),
+    'tts-bar': new MockElement('DIV', 'tts-bar'),
+    'tts-caption': new MockElement('SPAN', 'tts-caption'),
+    'tts-count': new MockElement('SPAN', 'tts-count'),
+    'tts-play': new MockElement('BUTTON', 'tts-play'),
+    'tts-prev': new MockElement('BUTTON', 'tts-prev'),
+    'tts-next': new MockElement('BUTTON', 'tts-next'),
+    'tts-stop': new MockElement('BUTTON', 'tts-stop'),
+    'tts-rate': new MockElement('SELECT', 'tts-rate'),
+    'find-bar': new MockElement('DIV', 'find-bar'),
+    'find-input': new MockElement('INPUT', 'find-input'),
+    'find-count': new MockElement('SPAN', 'find-count'),
+    'find-prev': new MockElement('BUTTON', 'find-prev'),
+    'find-next': new MockElement('BUTTON', 'find-next'),
+    'find-close': new MockElement('BUTTON', 'find-close'),
+    'word-tip': new MockElement('DIV', 'word-tip'),
+    'wt-word': new MockElement('SPAN', 'wt-word'),
+    'wt-phonetic': new MockElement('SPAN', 'wt-phonetic'),
+    'wt-defs': new MockElement('DIV', 'wt-defs'),
+    'wt-foot': new MockElement('DIV', 'wt-foot'),
+    'wt-close': new MockElement('BUTTON', 'wt-close'),
+    'wt-speak': new MockElement('BUTTON', 'wt-speak'),
   };
+  fixedIds['btn-bilingual'].textContent = '双语';
+  fixedIds['tts-bar'].hidden = true;
+  fixedIds['find-bar'].hidden = true;
+  fixedIds['word-tip'].hidden = true;
   const progBar = new MockElement('I');
   fixedIds.progress.appendChild(progBar);
   const lightbox = new MockElement('DIV', 'lightbox');
@@ -351,6 +617,34 @@ function createDomHarness(opts) {
     return fallbackBySelector.get(selList);
   }
 
+  function collectTextNodes(root) {
+    const out = [];
+    const rec = (n) => {
+      for (const ch of n.childNodes) {
+        if (ch.nodeType === 3) out.push(ch);
+        else if (ch.nodeType === 1) rec(ch);
+      }
+    };
+    if (root) rec(root);
+    return out;
+  }
+
+  function cloneRangeBetween(root, startNode, startOff, endNode, endOff) {
+    const frag = new MockFragment();
+    const textNodes = collectTextNodes(root);
+    const i0 = textNodes.indexOf(startNode);
+    const i1 = textNodes.indexOf(endNode);
+    if (i0 < 0 || i1 < 0 || i0 > i1) return frag;
+    for (let i = i0; i <= i1; i++) {
+      const tn = textNodes[i];
+      const s = i === i0 ? startOff : 0;
+      const e = i === i1 ? endOff : tn.nodeValue.length;
+      const part = tn.nodeValue.slice(s, e);
+      if (part) frag.appendChild(new MockTextNode(part));
+    }
+    return frag;
+  }
+
   const files = o.files || {};
   const rawFiles = o.rawFiles || {};
   const blobTracker = { n: 0, created: [], revoked: [] };
@@ -366,10 +660,37 @@ function createDomHarness(opts) {
     };
   }
 
+  const translateMap = o.translateMap || {};
+  const dictMap = o.dictMap || {};
+  const appConfig = Object.assign({ sourceLang: 'auto', targetLang: 'zh-CN', tts: {} }, o.config || {});
+  const sandboxSetTimeout = o.fastTimers
+    ? (fn, ms, ...args) => setTimeout(fn, ms >= 2000 ? 15 : ms, ...args)
+    : setTimeout;
+
+  class FakeAudio {
+    constructor(src) {
+      this.src = src || '';
+      this.paused = true;
+      this.playbackRate = 1;
+      this.error = null;
+      this.onended = null;
+      this.onerror = null;
+      audioInstances.push(this);
+    }
+    play() {
+      this.paused = false;
+      return Promise.resolve();
+    }
+    pause() {
+      this.paused = true;
+    }
+  }
+
   const sandbox = {
     console,
-    setTimeout,
+    setTimeout: sandboxSetTimeout,
     clearTimeout,
+    requestAnimationFrame: (fn) => setTimeout(fn, 0),
     URL: MockURL,
     TextDecoder,
     Uint8Array,
@@ -380,6 +701,20 @@ function createDomHarness(opts) {
     DataView,
     ArrayBuffer,
     AbortController,
+    Audio: FakeAudio,
+    SpeechSynthesisUtterance: class MockUtterance {
+      constructor(t) { this.text = t; this.lang = ''; this.rate = 1; }
+    },
+    speechSynthesis: {
+      cancel() {},
+      speak(u) { setTimeout(() => { if (u && u.onend) u.onend(); }, 5); },
+      pause() {},
+      resume() {},
+    },
+    CSS: { highlights: new Map() },
+    Highlight: class MockHighlight {
+      constructor(...ranges) { this.ranges = ranges; }
+    },
     performance: { now: () => Date.now() },
     localStorage: {
       _m: new Map(),
@@ -396,29 +731,85 @@ function createDomHarness(opts) {
       querySelectorAll: (sel) => rootDoc.querySelectorAll(sel),
       getElementById: (id) => fixedIds[id] || null,
       createElement: (t) => new MockElement(t),
-      createTreeWalker: () => ({ nextNode: () => null }),
+      createTextNode: (t) => new MockTextNode(t),
+      createDocumentFragment: () => new MockFragment(),
+      createTreeWalker: (root, what) => {
+        const list = what === 4 ? collectTextNodes(root) : [];
+        let idx = -1;
+        return {
+          currentNode: null,
+          nextNode() {
+            idx++;
+            if (idx >= list.length) {
+              this.currentNode = null;
+              return null;
+            }
+            this.currentNode = list[idx];
+            return this.currentNode;
+          },
+        };
+      },
+      createRange: () => {
+        const r = {
+          startContainer: null,
+          startOffset: 0,
+          endContainer: null,
+          endOffset: 0,
+          setStart(n, off) { this.startContainer = n; this.startOffset = off; },
+          setEnd(n, off) { this.endContainer = n; this.endOffset = off; },
+          cloneContents() {
+            let root = this.startContainer;
+            while (root && root.parentNode) root = root.parentNode;
+            return cloneRangeBetween(root, this.startContainer, this.startOffset, this.endContainer, this.endOffset);
+          },
+          getBoundingClientRect() {
+            return { top: 100, bottom: 120, left: 10, right: 40, width: 30, height: 20 };
+          },
+        };
+        return r;
+      },
+      caretRangeFromPoint: o.caretRangeFromPoint || null,
       addEventListener: () => {},
     },
-    fetch: async (url) => {
+    fetch: async (url, init) => {
+      const jsonRes = (status, data) => ({
+        ok: status >= 200 && status < 300,
+        status,
+        json: async () => data,
+        text: async () => JSON.stringify(data),
+      });
       const u = new URL(String(url));
       if (u.pathname === '/api/config') {
-        return { ok: true, status: 200, json: async () => ({ defaultRoot: ROOT_DIR, defaultFile: '' }) };
+        return jsonRes(200, { defaultRoot: ROOT_DIR, defaultFile: '' });
       }
       if (u.pathname === '/api/translate/status') {
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({ engine: { tts: { available: false } }, config: { service: 'bing', tts: {} } }),
-        };
+        return jsonRes(200, { engine: { tts: { available: false } }, config: Object.assign({ service: 'bing' }, appConfig) });
+      }
+      if (u.pathname === '/api/detect') {
+        return jsonRes(200, { lang: o.detectedLang || 'en' });
+      }
+      if (u.pathname === '/api/translate') {
+        const reqBody = init && init.body ? JSON.parse(init.body) : {};
+        const texts = Array.isArray(reqBody.texts) ? reqBody.texts : [];
+        translateRequests.push(texts);
+        return jsonRes(200, {
+          translations: texts.map((t) => (t in translateMap ? translateMap[t] : '译:' + t)),
+        });
+      }
+      if (u.pathname === '/api/dict') {
+        const w = u.searchParams.get('word') || '';
+        dictCalls.push(w);
+        const entry = dictMap[w] || { word: w, phonetic: 'w', meanings: ['meaning of ' + w], source: 'youdao' };
+        return jsonRes(200, entry);
       }
       if (u.pathname === '/api/browse') {
-        return { ok: true, status: 200, json: async () => ({ entries: [] }) };
+        return jsonRes(200, { entries: [] });
       }
       if (u.pathname === '/api/raw') {
         const p = u.searchParams.get('path');
         const buf = rawFiles[p];
         if (!buf) {
-          return { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
+          return jsonRes(404, { error: 'not found' });
         }
         const ab = buf instanceof ArrayBuffer ? buf : buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
         return { ok: true, status: 200, arrayBuffer: async () => ab };
@@ -427,36 +818,62 @@ function createDomHarness(opts) {
         const p = u.searchParams.get('path');
         const rec = files[p];
         if (!rec) {
-          return { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
+          return jsonRes(404, { error: 'not found' });
         }
         if (rec.tooLarge) {
-          return {
-            ok: false,
-            status: 413,
-            json: async () => ({
-              error: '文件过大，暂不支持内联预览（上限 32 MB）',
-              code: 'too-large',
-              path: p,
-            }),
-          };
-        }
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({
+          return jsonRes(413, {
+            error: '文件过大，暂不支持内联预览（上限 32 MB）',
+            code: 'too-large',
             path: p,
-            text: rec.text,
-            size: Buffer.byteLength(rec.text, 'utf8'),
-            encoding: rec.encoding || 'utf-8',
-          }),
-        };
+          });
+        }
+        return jsonRes(200, {
+          path: p,
+          text: rec.text,
+          size: Buffer.byteLength(rec.text, 'utf8'),
+          encoding: rec.encoding || 'utf-8',
+        });
       }
-      return { ok: true, status: 200, json: async () => ({}) };
+      return jsonRes(200, {});
     },
     NodeFilter: { SHOW_TEXT: 4 },
-    getSelection: () => null,
+    getSelection: () => ({ isCollapsed: true, toString: () => '' }),
     matchMedia: () => ({ matches: false, addEventListener() {} }),
   };
+
+  if (o.withDomParser !== false) {
+    sandbox.DOMParser = class MockDOMParser {
+      parseFromString(htmlStr) {
+        if (o.domParserThrow) throw new Error('mock DOMParser failure');
+        const raw = String(htmlStr || '');
+        let titleText = '';
+        const titleM = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(raw);
+        if (titleM) titleText = decodeBasicEntities(titleM[1]).trim();
+        let bodyHtml = raw;
+        const bodyM = /<body\b[^>]*>([\s\S]*?)<\/body>/i.exec(raw);
+        if (bodyM) {
+          bodyHtml = bodyM[1];
+        } else {
+          bodyHtml = raw
+            .replace(/<head\b[^>]*>[\s\S]*?<\/head>/gi, '')
+            .replace(/<\/?(?:html|head|body)\b[^>]*>/gi, '');
+        }
+        const docRoot = new MockElement('HTML');
+        const docBody = new MockElement('BODY');
+        docRoot.appendChild(docBody);
+        docBody.innerHTML = bodyHtml;
+        return {
+          body: docBody,
+          title: titleText,
+          querySelector: (sel) => docRoot.querySelector(sel),
+          querySelectorAll: (sel) => docRoot.querySelectorAll(sel),
+          createElement: (t) => new MockElement(t),
+          createTextNode: (t) => new MockTextNode(t),
+          createTreeWalker: (r, what) => sandbox.document.createTreeWalker(r, what),
+        };
+      }
+    };
+  }
 
   if (o.trackBlobs) {
     sandbox.Blob = class MockBlob {
@@ -467,7 +884,9 @@ function createDomHarness(opts) {
       }
     };
   }
-  if (o.withHljs) {
+  if (o.hljsObj) {
+    sandbox.hljs = o.hljsObj;
+  } else if (o.withHljs) {
     const supported = new Set(o.supportedLangs || ['python', 'py', 'json', 'javascript', 'js']);
     sandbox.hljs = {
       getLanguage: (lang) => (supported.has(String(lang || '').toLowerCase()) ? { name: lang } : undefined),
@@ -477,11 +896,20 @@ function createDomHarness(opts) {
       },
     };
   }
-  if (o.markedParse) {
+  if (o.markedObj) {
+    sandbox.marked = o.markedObj;
+  } else if (o.markedParse) {
     sandbox.marked = { parse: o.markedParse };
   }
-  if (o.withDomPurify !== false) {
+  if (o.domPurifyObj) {
+    sandbox.DOMPurify = o.domPurifyObj;
+  } else if (o.withDomPurify !== false) {
     sandbox.DOMPurify = { sanitize: (html) => html };
+  }
+  if (o.mammothObj) {
+    sandbox.mammoth = o.mammothObj;
+  } else if (o.mammothConvertToHtml) {
+    sandbox.mammoth = { convertToHtml: o.mammothConvertToHtml };
   }
   if (o.withXlsx) {
     const vendorXlsx = path.join(ROOT_DIR, 'src', 'renderer', 'vendor', 'xlsx.full.min.js');
@@ -494,6 +922,9 @@ function createDomHarness(opts) {
   }
 
   sandbox.window = sandbox;
+  sandbox.innerWidth = 1280;
+  sandbox.innerHeight = 800;
+  sandbox.scrollY = 0;
   sandbox.window.addEventListener = () => {};
   sandbox.window.scrollTo = () => {};
 
@@ -501,10 +932,22 @@ function createDomHarness(opts) {
   vm.runInNewContext(code, sandbox, { filename: 'src/renderer/app.js' });
   return {
     sandbox,
+    body,
+    rootDoc,
     content: fixedIds.content,
+    toc: fixedIds.toc,
     toastBox: fixedIds.toast,
     lightbox: fixedIds.lightbox,
+    btnBilingual: fixedIds['btn-bilingual'],
+    btnRead: fixedIds['btn-read'],
+    ttsBar: fixedIds['tts-bar'],
+    findBar: fixedIds['find-bar'],
+    findInput: fixedIds['find-input'],
+    findCount: fixedIds['find-count'],
     hljsCalls,
+    dictCalls,
+    translateRequests,
+    audioInstances,
     blobTracker,
   };
 }
@@ -986,4 +1429,612 @@ test('server /api/read decodes UTF-8, UTF-8 BOM, UTF-16 LE/BE, and GBK cleanly',
     }
     rmrf(tmpRoot);
   }
+});
+
+/* ------------------------------------------------------------------ */
+/* 3. Issue 1 & Issue 2: 第三方库降级、DOM 能力识别与交互隔离         */
+/* ------------------------------------------------------------------ */
+
+test('Issue 1: Markdown renders safely via basicSanitize when DOMPurify is missing', async () => {
+  const md = [
+    '# Safe Title',
+    '',
+    'Safe paragraph with [ok](https://example.com).',
+    '',
+    '- [x] task done',
+    '',
+    '<script>alert(1)</script>',
+    '<img src="https://x.test/a.png" onerror="alert(1)">',
+    '<a href="javascript:alert(1)">bad</a>',
+    '<div id="content">clobber</div>',
+    '<svg onload="alert(1)"></svg>',
+  ].join('\n');
+
+  const { sandbox, content, toc, toastBox } = createDomHarness({
+    withDomPurify: false,
+    withHljs: true,
+    files: { 'D:\\notes\\xss.md': { text: md } },
+    markedParse: () =>
+      '<h1>Safe Title</h1>' +
+      '<p>Safe paragraph with <a href="https://example.com">ok</a>.</p>' +
+      '<ul><li class="task-list-item"><input type="checkbox" checked> task done</li></ul>' +
+      '<script>alert(1)</script>' +
+      '<img src="https://x.test/a.png" onerror="alert(1)">' +
+      '<a href="javascript:alert(1)">bad</a>' +
+      '<div id="content">clobber</div>' +
+      '<svg onload="alert(1)"></svg>',
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  const ok = await sandbox.__reader.openFile('D:\\notes\\xss.md');
+  assert.equal(ok, true);
+  assert.equal(content.querySelectorAll('.err-card').length, 0);
+  assert.equal(content.querySelectorAll('script').length, 0, '<script> must be stripped');
+  assert.equal(content.querySelectorAll('svg').length, 0, '<svg> must be stripped');
+  assert.equal(content.querySelectorAll('#content').length, 0, 'id="content" clobbering must be stripped');
+
+  const imgs = content.querySelectorAll('img');
+  assert.equal(imgs.length, 1);
+  assert.equal(imgs[0].getAttribute('onerror'), null, 'onerror attribute must be stripped');
+
+  const links = content.querySelectorAll('a');
+  const safeLink = links.find((a) => a.textContent === 'ok');
+  const badLink = links.find((a) => a.textContent === 'bad');
+  assert.ok(safeLink && safeLink.getAttribute('href') === 'https://example.com');
+  assert.ok(badLink && badLink.getAttribute('href') === null, 'javascript: href must be stripped');
+
+  const cb = content.querySelector('input');
+  assert.ok(cb && cb.type === 'checkbox' && cb.disabled === true && cb.checked === true);
+  assert.ok(toc.querySelectorAll('a').length >= 1);
+  assert.equal(sandbox.__reader.state.translatable, true);
+  const domPurifyWarns = toastBox.childNodes.filter(
+    (t) => t.className.includes('warn') && t.textContent.includes('DOMPurify')
+  );
+  assert.equal(domPurifyWarns.length, 1, 'missing DOMPurify should warn once');
+});
+
+test('Issue 1: HTML renders safely with basicSanitize when DOMPurify and hljs are missing', async () => {
+  const htmlDoc =
+    '<!doctype html><html><head><title>Doc</title><style>body{display:none}</style><script>evil()</script></head>' +
+    '<body><p onclick="evil()">Read me.</p><a href="javascript:evil()">x</a>' +
+    '<pre><code class="language-js">const x = 1;</code></pre></body></html>';
+
+  const { sandbox, content, toastBox } = createDomHarness({
+    withDomPurify: false,
+    withHljs: false,
+    files: { 'D:\\notes\\page.html': { text: htmlDoc } },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  const ok = await sandbox.__reader.openFile('D:\\notes\\page.html');
+  assert.equal(ok, true);
+  assert.equal(content.querySelectorAll('.err-card').length, 0);
+  assert.equal(content.querySelectorAll('script').length, 0);
+  assert.equal(content.querySelectorAll('style').length, 0);
+
+  const p = content.querySelector('p');
+  assert.ok(p && p.textContent === 'Read me.');
+  assert.equal(p.getAttribute('onclick'), null);
+
+  const a = content.querySelector('a');
+  assert.ok(a && a.getAttribute('href') === null);
+  assert.equal(content.querySelectorAll('.code-block').length, 1);
+  assert.equal(sandbox.__reader.state.translatable, true);
+  assert.ok(
+    toastBox.childNodes.some(
+      (t) => t.className.includes('warn') && t.textContent.includes('highlight.js') && t.textContent.includes('DOMPurify')
+    )
+  );
+});
+
+test('Issue 1: DOCX renders safely via basicSanitize when DOMPurify and hljs are missing', async () => {
+  const { sandbox, content, toastBox } = createDomHarness({
+    withDomPurify: false,
+    withHljs: false,
+    rawFiles: { 'D:\\notes\\a.docx': Buffer.from('PK-docx') },
+    mammothConvertToHtml: async () => ({
+      value:
+        '<p>Word prose.</p>' +
+        '<img src="https://x.test/a.png" onerror="alert(1)">' +
+        '<script>bad()</script>' +
+        '<pre><code class="language-py">x=1</code></pre>',
+    }),
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  const ok = await sandbox.__reader.openFile('D:\\notes\\a.docx');
+  assert.equal(ok, true);
+  assert.equal(content.querySelectorAll('.err-card').length, 0);
+  assert.equal(content.querySelectorAll('script').length, 0);
+  const img = content.querySelector('img');
+  assert.ok(img && img.getAttribute('onerror') === null);
+  assert.ok(content.textContent.includes('Word prose.'));
+  assert.equal(content.querySelectorAll('.code-block').length, 1);
+  assert.equal(sandbox.__reader.state.translatable, true);
+  assert.ok(toastBox.childNodes.some((t) => t.className.includes('warn') && t.textContent.includes('DOMPurify')));
+});
+
+test('Issue 1: broken non-callable library objects trigger warnings and safe fallbacks', async () => {
+  const md = '# Heading\n\nBody text.\n\n```js\nconst a = 1;\n```\n\n<script>bad()</script>';
+  const h1 = createDomHarness({
+    domPurifyObj: {},
+    hljsObj: {},
+    markedObj: {},
+    files: { 'D:\\notes\\broken.md': { text: md } },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  const okMd = await h1.sandbox.__reader.openFile('D:\\notes\\broken.md');
+  assert.equal(okMd, true);
+  assert.equal(h1.content.querySelectorAll('.err-card').length, 0);
+  assert.equal(h1.content.querySelectorAll('script').length, 0);
+  assert.equal(h1.content.querySelectorAll('.code-block').length, 1);
+  assert.equal(h1.content.querySelectorAll('.doc-fallback-notice').length, 1);
+  assert.ok(
+    h1.toastBox.childNodes.some(
+      (t) => t.className.includes('warn') && t.textContent.includes('highlight.js') && t.textContent.includes('DOMPurify')
+    )
+  );
+
+  const h2 = createDomHarness({
+    mammothObj: {},
+    rawFiles: { 'D:\\notes\\broken.docx': Buffer.from('PK-docx') },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  const okDocx = await h2.sandbox.__reader.openFile('D:\\notes\\broken.docx');
+  assert.equal(okDocx, false);
+  assert.equal(h2.content.querySelectorAll('.err-card').length, 1);
+});
+
+test('Issue 1: basicSanitize does not throw or inject raw script when DOMParser is missing or throws', async () => {
+  for (const harnessOpts of [
+    { withDomPurify: false, withDomParser: false },
+    { withDomPurify: false, domParserThrow: true },
+  ]) {
+    const { sandbox, content } = createDomHarness(Object.assign({}, harnessOpts, {
+      files: { 'D:\\notes\\raw.md': { text: '<script>alert(1)</script>' } },
+      markedParse: (t) => t,
+    }));
+    await new Promise((r) => setTimeout(r, 20));
+
+    const ok = await sandbox.__reader.openFile('D:\\notes\\raw.md');
+    assert.equal(ok, true);
+    assert.equal(content.querySelectorAll('script').length, 0);
+    assert.equal(content.innerHTML.includes('<script>'), false);
+  }
+});
+
+test('Issue 2: marked missing renders semantic fallback in openFile and openLocalFile with bilingual + TTS', async () => {
+  const md = [
+    '# Fallback Heading',
+    '',
+    'First fallback sentence. Second fallback sentence.',
+    '',
+    '- list item alpha',
+    '1. ordered step one',
+    '',
+    '---',
+    '',
+    '```js',
+    'const a = 1;',
+    '```',
+    '',
+    '<script>alert(1)</script>',
+  ].join('\n');
+
+  const { sandbox, content, toc, toastBox, translateRequests, audioInstances } = createDomHarness({
+    markedParse: null,
+    withHljs: true,
+    files: { 'D:\\notes\\fallback.md': { text: md } },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  const ok = await sandbox.__reader.openFile('D:\\notes\\fallback.md');
+  assert.equal(ok, true);
+  assert.equal(content.querySelectorAll('.err-card').length, 0);
+  assert.equal(content.querySelectorAll('.doc-fallback-notice').length, 1);
+  assert.equal(content.querySelectorAll('h1').length, 1);
+  assert.ok(content.querySelectorAll('p').length >= 1);
+  assert.equal(content.querySelectorAll('ul li').length, 1);
+  assert.equal(content.querySelectorAll('ol li').length, 1);
+  assert.equal(content.querySelectorAll('hr').length, 1);
+  assert.equal(content.querySelectorAll('.code-block').length, 1);
+  assert.equal(content.querySelectorAll('button.code-copy').length, 1);
+  assert.equal(content.querySelectorAll('script').length, 0);
+  assert.ok(toc.querySelectorAll('a').length >= 1);
+  assert.equal(sandbox.__reader.state.translatable, true);
+  assert.ok(toastBox.childNodes.some((t) => t.className.includes('warn')));
+
+  sandbox.__reader.bilingual.setMode('dual');
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(translateRequests.length >= 1);
+  assert.ok(content.querySelectorAll('.bi-zh, .trans-block').length >= 1);
+
+  await sandbox.__reader.tts.start();
+  assert.ok(audioInstances.length >= 1);
+  sandbox.__reader.tts.stop();
+
+  const localOk = await sandbox.__reader.openLocalFile({
+    name: 'local_fallback.md',
+    size: Buffer.byteLength(md, 'utf8'),
+    arrayBuffer: async () => Buffer.from(md, 'utf8'),
+  });
+  assert.equal(localOk, true);
+  assert.equal(content.querySelectorAll('.doc-fallback-notice').length, 1);
+  assert.equal(content.querySelectorAll('h1').length, 1);
+  assert.equal(sandbox.__reader.state.translatable, true);
+});
+
+test('Issue 2: marked.parse throwing or returning non-string triggers semantic fallback instead of raw pre trap', async () => {
+  const md = '# Heading\n\nValid paragraph text.';
+  for (const markedParse of [
+    () => { throw new Error('parse fail'); },
+    () => 42,
+  ]) {
+    const { sandbox, content, toastBox } = createDomHarness({
+      markedParse,
+      files: { 'D:\\notes\\bad_marked.md': { text: md } },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    const ok = await sandbox.__reader.openFile('D:\\notes\\bad_marked.md');
+    assert.equal(ok, true);
+    assert.equal(content.querySelectorAll('.doc-fallback-notice').length, 1);
+    assert.equal(content.querySelectorAll('h1').length, 1);
+    assert.equal(content.querySelectorAll('p').length, 1);
+    assert.equal(content.querySelectorAll('pre').length, 0);
+    assert.equal(sandbox.__reader.state.translatable, true);
+    assert.ok(toastBox.childNodes.some((t) => t.className.includes('warn')));
+  }
+});
+
+test('Issue 2: empty and code-only MD, HTML, and DOCX set state.translatable = false', async () => {
+  const h = createDomHarness({
+    markedParse: (t) => (t.includes('```') ? '<pre><code class="language-js">const a = 1;</code></pre>' : ''),
+    files: {
+      'D:\\notes\\code_only.md': { text: '```js\nconst a = 1;\n```' },
+      'D:\\notes\\empty.md': { text: '' },
+      'D:\\notes\\empty.html': { text: '<script>alert(1)</script>' },
+    },
+    rawFiles: {
+      'D:\\notes\\empty.docx': Buffer.from('PK-empty'),
+      'D:\\notes\\code.docx': Buffer.from('PK-code'),
+    },
+    mammothConvertToHtml: async ({ arrayBuffer }) => {
+      const s = Buffer.from(arrayBuffer).toString('utf8');
+      if (s === 'PK-code') return { value: '<pre><code>x = 1</code></pre>' };
+      return { value: '' };
+    },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  await h.sandbox.__reader.openFile('D:\\notes\\code_only.md');
+  assert.equal(h.sandbox.__reader.state.translatable, false);
+
+  await h.sandbox.__reader.openFile('D:\\notes\\empty.md');
+  assert.equal(h.sandbox.__reader.state.translatable, false);
+
+  await h.sandbox.__reader.openFile('D:\\notes\\empty.html');
+  assert.equal(h.content.querySelectorAll('.doc-fallback-notice').length, 1);
+  assert.equal(h.sandbox.__reader.state.translatable, false);
+
+  await h.sandbox.__reader.openFile('D:\\notes\\empty.docx');
+  assert.equal(h.content.querySelectorAll('.doc-fallback-notice').length, 1);
+  assert.equal(h.sandbox.__reader.state.translatable, false);
+
+  await h.sandbox.__reader.openFile('D:\\notes\\code.docx');
+  assert.equal(h.sandbox.__reader.state.translatable, false);
+
+  const hNoMarked = createDomHarness({
+    markedParse: null,
+    files: { 'D:\\notes\\code_nomarked.md': { text: '```js\nconst a = 1;\n```' } },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  await hNoMarked.sandbox.__reader.openFile('D:\\notes\\code_nomarked.md');
+  assert.equal(hNoMarked.sandbox.__reader.state.translatable, false);
+});
+
+test('Issue 2: setBilingualMode reverts to off on 0-unit target-language docs and rejects non-translatable docs', async () => {
+  const { sandbox, body, btnBilingual, toastBox } = createDomHarness({
+    config: { targetLang: 'zh-CN', sourceLang: 'auto', tts: {} },
+    detectedLang: 'zh',
+    markedParse: (t) => (t.includes('```') ? '<pre><code>const a = 1;</code></pre>' : '<h1>中文标题</h1><p>这是纯中文正文段落。</p>'),
+    files: {
+      'D:\\notes\\zh.md': { text: '中文正文' },
+      'D:\\notes\\code.md': { text: '```\ncode\n```' },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  await sandbox.__reader.openFile('D:\\notes\\zh.md');
+  assert.equal(sandbox.__reader.state.translatable, true);
+
+  sandbox.__reader.bilingual.setMode('dual');
+  assert.equal(sandbox.__reader.bilingual.mode(), 'off');
+  assert.equal(body.classList.contains('trans-off'), true);
+  assert.equal(body.classList.contains('trans-dual'), false);
+  assert.equal(btnBilingual.textContent, '双语');
+  assert.equal(btnBilingual.classList.contains('active'), false);
+  assert.equal(sandbox.localStorage.getItem('media-reader/bilingualMode'), 'off');
+  assert.ok(toastBox.childNodes.some((t) => t.textContent.includes('已是目标语言')));
+  assert.equal(sandbox.__reader.state.translatable, true, 'pure-Chinese prose must remain TTS-capable');
+
+  // autoResume on openFile should revert active mode without erasing saved preference
+  sandbox.localStorage.setItem('media-reader/bilingualMode', 'dual');
+  await sandbox.__reader.openFile('D:\\notes\\zh.md');
+  assert.equal(sandbox.__reader.bilingual.mode(), 'off');
+  assert.equal(body.classList.contains('trans-off'), true);
+  assert.equal(sandbox.localStorage.getItem('media-reader/bilingualMode'), 'dual');
+
+  // clicking #btn-bilingual on code-only doc keeps mode off and shows toast
+  const beforeToasts = toastBox.childNodes.length;
+  await sandbox.__reader.openFile('D:\\notes\\code.md');
+  assert.equal(sandbox.__reader.state.translatable, false);
+  btnBilingual.click();
+  assert.equal(sandbox.__reader.bilingual.mode(), 'off');
+  assert.ok(toastBox.childNodes.length > beforeToasts);
+});
+
+test('Issue 2: startArticle rejects empty or code-only docs cleanly without flashing ttsBar', async () => {
+  const { sandbox, ttsBar, btnRead, toastBox } = createDomHarness({
+    markedParse: () => '<pre><code>const a = 1;</code></pre>',
+    files: { 'D:\\notes\\code.md': { text: '```js\nconst a = 1;\n```' } },
+    rawFiles: { 'D:\\notes\\empty.docx': Buffer.from('PK-empty') },
+    mammothConvertToHtml: async () => ({ value: '' }),
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  await sandbox.__reader.openFile('D:\\notes\\code.md');
+  await sandbox.__reader.tts.start();
+  assert.equal(sandbox.__reader.tts.state.mode, 'idle');
+  assert.equal(ttsBar.hidden, true);
+  assert.equal(btnRead.classList.contains('active'), false);
+  assert.ok(toastBox.childNodes.some((t) => t.className.includes('warn') && t.textContent.includes('可朗读')));
+
+  await sandbox.__reader.openFile('D:\\notes\\empty.docx');
+  await sandbox.__reader.tts.start();
+  assert.equal(sandbox.__reader.tts.state.mode, 'idle');
+  assert.equal(ttsBar.hidden, true);
+  assert.equal(btnRead.classList.contains('active'), false);
+});
+
+test('Issue 2: wordAtPoint and collectFindRanges exclude fallback notices, cards, code, metadata, and translations', async () => {
+  let activeRange = null;
+  const h = createDomHarness({
+    fastTimers: true,
+    caretRangeFromPoint: () => activeRange,
+    markedParse: null,
+    files: {
+      'D:\\notes\\doc.md': { text: '# TargetWord Heading\n\nHello TargetWord prose.' },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  await h.sandbox.__reader.openFile('D:\\notes\\doc.md');
+
+  const excludedClasses = ['doc-fallback-notice', 'err-card', 'card', 'code-block', 'doc-meta', 'bi-zh', 'trans-block', 'sheet-body'];
+  for (const cls of excludedClasses) {
+    const box = h.sandbox.document.createElement('div');
+    box.className = cls;
+    const p = h.sandbox.document.createElement('p');
+    const tn = h.sandbox.document.createTextNode('TargetWord sample');
+    p.appendChild(tn);
+    box.appendChild(p);
+    h.content.appendChild(box);
+    activeRange = { startContainer: tn, startOffset: 2 };
+    h.content.dispatchEvent({ type: 'mousemove', clientX: 10, clientY: 10 });
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  assert.equal(h.dictCalls.length, 0, 'excluded containers must never trigger /api/dict');
+
+  const proseP = h.content.querySelector('p');
+  const proseText = proseP.firstChild;
+  activeRange = { startContainer: proseText, startOffset: 1 };
+  h.content.dispatchEvent({ type: 'mousemove', clientX: 10, clientY: 10 });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(h.dictCalls.length, 1, 'prose <p> hover must trigger /api/dict');
+
+  h.findInput.value = 'TargetWord';
+  h.findInput.dispatchEvent({ type: 'input' });
+  await new Promise((r) => setTimeout(r, 160));
+  const findAll = h.sandbox.CSS.highlights.get('find-all');
+  // .code-block and .sheet-body are searchable in Ctrl+F, while notices/cards/meta/translations are excluded
+  assert.equal(h.findCount.textContent, '1/4');
+  assert.equal(findAll.ranges.length, 4);
+  for (const r of findAll.ranges) {
+    assert.equal(
+      Boolean(r.startContainer.parentElement.closest('.doc-fallback-notice, .err-card, .card, .doc-meta, .bi-zh, .trans-block')),
+      false,
+      'find ranges must exclude notices, error/info cards, doc-meta, and translation blocks'
+    );
+  }
+});
+
+test('Issue 2: mammoth conversion error is isolated and does not break subsequent openFile or openLocalFile', async () => {
+  const { sandbox, content, toc, audioInstances } = createDomHarness({
+    markedParse: (t) => '<h1>' + t + '</h1><p>Valid English sentence.</p>',
+    rawFiles: { 'D:\\notes\\bad.docx': Buffer.from('corrupt') },
+    files: { 'D:\\notes\\good.md': { text: 'Good Doc' } },
+    mammothConvertToHtml: async () => { throw new Error('corrupt docx'); },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  const okBad = await sandbox.__reader.openFile('D:\\notes\\bad.docx');
+  assert.equal(okBad, false);
+  assert.equal(content.querySelectorAll('.err-card').length, 1);
+  assert.equal(sandbox.__reader.state.translatable, false);
+  assert.equal(sandbox.__reader.bilingual.mode(), 'off');
+  assert.equal(sandbox.__reader.tts.state.mode, 'idle');
+  assert.equal(toc.querySelectorAll('a').length, 0);
+  assert.equal(sandbox.__reader.ready, true);
+
+  const okGood = await sandbox.__reader.openFile('D:\\notes\\good.md');
+  assert.equal(okGood, true);
+  assert.equal(content.querySelectorAll('.err-card').length, 0);
+  assert.equal(sandbox.__reader.state.translatable, true);
+  sandbox.__reader.bilingual.setMode('dual');
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(content.querySelectorAll('.trans-block').length >= 1);
+  await sandbox.__reader.tts.start();
+  assert.ok(audioInstances.length >= 1);
+  sandbox.__reader.tts.stop();
+
+  const okLocal = await sandbox.__reader.openLocalFile({
+    name: 'good_local.md',
+    size: 10,
+    arrayBuffer: async () => Buffer.from('Local Good', 'utf8'),
+  });
+  assert.equal(okLocal, true);
+  assert.equal(content.querySelectorAll('.err-card').length, 0);
+  assert.equal(sandbox.__reader.state.translatable, true);
+});
+
+test('Regression guard: renderTextFromData and PDF #btn-bilingual behavior remain intact in upgraded harness', async () => {
+  const { sandbox, body, content, btnBilingual, toastBox } = createDomHarness({
+    withHljs: true,
+    files: {
+      'D:\\notes\\plain.txt': { text: 'Plain text line.' },
+      'D:\\notes\\app.py': { text: 'print("ok")' },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  const okTxt = await sandbox.__reader.openFile('D:\\notes\\plain.txt');
+  assert.equal(okTxt, true);
+  assert.equal(content.querySelectorAll('.code-block.file-code').length, 1);
+  assert.equal(content.querySelectorAll('button.code-copy').length, 1);
+  assert.equal(sandbox.__reader.state.translatable, false);
+
+  const okPy = await sandbox.__reader.openFile('D:\\notes\\app.py');
+  assert.equal(okPy, true);
+  assert.equal(content.querySelectorAll('.code-block.file-code').length, 1);
+  assert.equal(sandbox.__reader.state.translatable, false);
+
+  const okPdf = await sandbox.__reader.openFile('D:\\papers\\demo.pdf');
+  assert.equal(okPdf, true);
+  assert.equal(body.classList.contains('pdf-view'), true);
+  assert.equal(sandbox.__reader.state.translatable, false);
+  btnBilingual.click();
+  assert.ok(toastBox.childNodes.some((t) => t.textContent.includes('流式阅读')));
+});
+
+test('R2.2b: extractXlsxImages failure isolates gracefully and renders Excel tabs and text tables', async () => {
+  const xlsxBuf = buildTestXlsxBuffer({ mode: 'wps' });
+  const { sandbox, content, toastBox } = createDomHarness({
+    withXlsx: true,
+    trackBlobs: true,
+    rawFiles: { 'D:\\sheets\\broken_imgs.xlsx': xlsxBuf },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  const origRead = sandbox.XLSX.read.bind(sandbox.XLSX);
+  sandbox.XLSX.read = function (data, opts) {
+    const wb = origRead(data, opts);
+    Object.defineProperty(wb, 'files', {
+      configurable: true,
+      get() {
+        throw new Error('simulated corrupt zip wb.files');
+      },
+    });
+    return wb;
+  };
+
+  const ok = await sandbox.__reader.openFile('D:\\sheets\\broken_imgs.xlsx');
+  assert.equal(ok, true, 'openFile must succeed even if extractXlsxImages throws');
+  assert.equal(content.querySelectorAll('.err-card').length, 0);
+  assert.equal(content.querySelectorAll('.sheet-tab').length, 1);
+  assert.equal(content.querySelector('.sheet-tab').textContent, 'Sheet1');
+  assert.equal(content.querySelectorAll('table.sheet-table').length, 1);
+  assert.ok(content.textContent.includes('正常嵌入图片'));
+  assert.ok(content.textContent.includes('图片案例'));
+  assert.ok(
+    content.querySelectorAll('.sheet-img-fallback').length >= 1,
+    'DISPIMG cells should degrade to .sheet-img-fallback when image extraction fails'
+  );
+  assert.ok(
+    toastBox.childNodes.some(
+      (t) => t.className.includes('warn') && t.textContent.includes('Excel 图片提取失败')
+    )
+  );
+
+  // Web local File 预览同样隔离
+  const ab = xlsxBuf.buffer.slice(xlsxBuf.byteOffset, xlsxBuf.byteOffset + xlsxBuf.byteLength);
+  const okLocal = await sandbox.__reader.openLocalFile({
+    name: 'local_broken_imgs.xlsx',
+    size: xlsxBuf.length,
+    arrayBuffer: async () => ab,
+  });
+  assert.equal(okLocal, true);
+  assert.equal(content.querySelectorAll('.err-card').length, 0);
+  assert.equal(content.querySelectorAll('table.sheet-table').length, 1);
+  assert.ok(content.textContent.includes('正常嵌入图片'));
+});
+
+test('R2.2b: single corrupt media entry in getUrl degrades only that image to .sheet-img-fallback', async () => {
+  const xlsxBuf = buildTestXlsxBuffer({ mode: 'wps' });
+  const { sandbox, content } = createDomHarness({
+    withXlsx: true,
+    trackBlobs: true,
+    rawFiles: { 'D:\\sheets\\partial_img_err.xlsx': xlsxBuf },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  const origRead = sandbox.XLSX.read.bind(sandbox.XLSX);
+  sandbox.XLSX.read = function (data, opts) {
+    const wb = origRead(data, opts);
+    const key = Object.keys(wb.files).find((k) => k.toLowerCase().endsWith('image1.png'));
+    assert.ok(key, 'test fixture must contain xl/media/image1.png');
+    wb.files[key] = {
+      get content() {
+        throw new Error('simulated corrupt png entry');
+      },
+    };
+    return wb;
+  };
+
+  const ok = await sandbox.__reader.openFile('D:\\sheets\\partial_img_err.xlsx');
+  assert.equal(ok, true);
+  assert.equal(content.querySelectorAll('.err-card').length, 0);
+  assert.equal(content.querySelectorAll('img.sheet-cell-img').length, 0);
+  assert.equal(content.querySelectorAll('.sheet-img-fallback').length, 3);
+  assert.ok(content.textContent.includes('正常嵌入图片'));
+});
+
+test('R1-C2 & R1-C4: missing hljs warns once across code+markdown and Ctrl+F excludes UI placeholders', async () => {
+  const { sandbox, content, toastBox, findInput, findCount } = createDomHarness({
+    withHljs: false,
+    withXlsx: true,
+    markedParse: (t) => '<p>' + t + '</p><pre><code class="language-js">FindNeedle();</code></pre>',
+    files: {
+      'D:\\notes\\a.py': { text: 'print("FindNeedle")' },
+      'D:\\notes\\b.md': { text: 'FindNeedle prose' },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  await sandbox.__reader.openFile('D:\\notes\\a.py');
+  await sandbox.__reader.openFile('D:\\notes\\b.md');
+  const hljsWarns = toastBox.childNodes.filter(
+    (t) =>
+      t.className.includes('warn') &&
+      (t.textContent.includes('代码高亮库未加载') || t.textContent.includes('highlight.js'))
+  );
+  assert.equal(hljsWarns.length, 1, 'missing hljs should warn only once across code + markdown');
+
+  for (const cls of ['welcome', 'img-error', 'media-error', 'pdf-flow-loading']) {
+    const el = sandbox.document.createElement('div');
+    el.className = cls;
+    el.textContent = 'FindNeedle';
+    content.appendChild(el);
+  }
+  const sheet = sandbox.document.createElement('div');
+  sheet.className = 'sheet-body';
+  sheet.textContent = 'FindNeedle';
+  content.appendChild(sheet);
+
+  findInput.value = 'FindNeedle';
+  findInput.dispatchEvent({ type: 'input' });
+  await new Promise((r) => setTimeout(r, 160));
+  // Matches <p>, .code-block, and .sheet-body (= 3); excludes .welcome/.img-error/.media-error/.pdf-flow-loading
+  assert.equal(findCount.textContent, '1/3');
 });
