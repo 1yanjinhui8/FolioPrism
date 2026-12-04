@@ -343,3 +343,120 @@ test('server /api/browse supports hidden/deps toggles, counts, unreadable entrie
     rmrf(tmpRoot);
   }
 });
+
+test('server enforces /api/read 415 for binary files, /api/dict 400 validation, clean static 404, and npm run web 401 hint', async () => {
+  const tmpRoot = makeTempDir('fp-bugfix-http-');
+  const fakeLocalAppData = path.join(tmpRoot, 'localappdata');
+  const filesDir = path.join(tmpRoot, 'files');
+  fs.mkdirSync(fakeLocalAppData, { recursive: true });
+  fs.mkdirSync(filesDir, { recursive: true });
+
+  const docxFile = path.join(filesDir, 'sample.docx');
+  const xlsxFile = path.join(filesDir, 'sample.xlsx');
+  const pdfFile = path.join(filesDir, 'sample.pdf');
+  const binFile = path.join(filesDir, 'sample.bin');
+  const nulDatFile = path.join(filesDir, 'unknown.dat');
+  const csvFile = path.join(filesDir, 'table.csv');
+
+  fs.writeFileSync(docxFile, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00]));
+  fs.writeFileSync(xlsxFile, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00]));
+  fs.writeFileSync(pdfFile, Buffer.from('%PDF-1.4\n%binary\n'));
+  fs.writeFileSync(binFile, Buffer.from([0xde, 0xad, 0xbe, 0xef]));
+  fs.writeFileSync(nulDatFile, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02]));
+  fs.writeFileSync(csvFile, 'col1,col2\n1,2\n', 'utf8');
+
+  const port = 8125 + (process.pid % 150);
+  const token = 'test-bugfix-token-170';
+  const harnessPath = path.join(tmpRoot, 'run_server.js');
+  fs.writeFileSync(
+    harnessPath,
+    [
+      `'use strict';`,
+      `process.argv.push('--port=${port}', '--token=${token}', '--no-open');`,
+      `const server = require(${JSON.stringify(path.join(ROOT_DIR, 'src', 'server', 'index.js'))});`,
+      `server.start({ port: ${port}, root: ${JSON.stringify(filesDir)}, openBrowser: false }).then((p) => {`,
+      `  process.stdout.write(JSON.stringify({ ready: true, port: p }) + '\\n');`,
+      `});`,
+      `process.stdin.setEncoding('utf8');`,
+      `process.stdin.on('data', (d) => { if (d.includes('shutdown')) { server.shutdown(); setTimeout(() => process.exit(0), 50); } });`,
+    ].join('\n'),
+    'utf8'
+  );
+
+  const srv = cp.spawn(process.execPath, [harnessPath], {
+    cwd: ROOT_DIR,
+    windowsHide: true,
+    env: Object.assign({}, process.env, { LOCALAPPDATA: fakeLocalAppData }),
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  let stderr = '';
+  srv.stderr.on('data', (d) => { stderr += d.toString(); });
+
+  try {
+    await new Promise((resolve, reject) => {
+      let buf = '';
+      const timer = setTimeout(() => reject(new Error('server start timeout: ' + stderr)), 10000);
+      srv.stdout.on('data', (d) => {
+        buf += d.toString();
+        if (buf.includes('"ready":true')) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      srv.on('exit', (code) => {
+        clearTimeout(timer);
+        reject(new Error('server exited early code=' + code + ' stderr=' + stderr));
+      });
+    });
+
+    // Bug-2: /api/read rejects binary formats (docx/xlsx/pdf/bin/NUL-byte dat) with 415 hinting /api/raw
+    for (const f of [docxFile, xlsxFile, pdfFile, binFile, nulDatFile]) {
+      const r = await httpGet(port, '/api/read?token=' + token + '&path=' + encodeURIComponent(f));
+      assert.equal(r.status, 415, 'expected 415 for binary file ' + path.basename(f));
+      const j = JSON.parse(r.body.toString('utf8'));
+      assert.equal(j.code, 'binary-file');
+      assert.ok(String(j.error).includes('/api/raw'), '415 error must point to /api/raw: ' + j.error);
+    }
+
+    // Text CSV still succeeds with 200
+    const rCsv = await httpGet(port, '/api/read?token=' + token + '&path=' + encodeURIComponent(csvFile));
+    assert.equal(rCsv.status, 200);
+    assert.equal(JSON.parse(rCsv.body.toString('utf8')).text, 'col1,col2\n1,2\n');
+
+    // Bug-4: unauthorized homepage mentions `npm run web` and NOT `node server.js`
+    const rUnauth = await httpGet(port, '/');
+    assert.equal(rUnauth.status, 401);
+    const unauthText = rUnauth.body.toString('utf8');
+    assert.ok(unauthText.includes('npm run web'), '401 hint must mention npm run web');
+    assert.ok(!unauthText.includes('node server.js'), '401 hint must NOT mention non-existent node server.js');
+
+    // Bug-5a: static 404 must not leak absolute filesystem path
+    const rStatic404 = await httpGet(port, '/assets/definitely-missing-file-170.js?token=' + token);
+    assert.equal(rStatic404.status, 404);
+    const static404Json = JSON.parse(rStatic404.body.toString('utf8'));
+    assert.equal(static404Json.error, 'file not found');
+    assert.equal(Object.prototype.hasOwnProperty.call(static404Json, 'path'), false, 'static 404 must omit path');
+
+    // Bug-5b: /api/dict empty, wrong param name, whitespace, and >80 chars return 400 naming `word`
+    for (const query of [
+      '/api/dict?token=' + token,
+      '/api/dict?token=' + token + '&q=hello',
+      '/api/dict?token=' + token + '&word=%20%20',
+      '/api/dict?token=' + token + '&word=' + 'a'.repeat(81),
+    ]) {
+      const rDict = await httpGet(port, query);
+      assert.equal(rDict.status, 400, 'expected 400 for ' + query);
+      const jDict = JSON.parse(rDict.body.toString('utf8'));
+      assert.equal(jDict.code, 'bad-request');
+      assert.ok(String(jDict.error).includes('word'), '400 error must name param word: ' + jDict.error);
+    }
+  } finally {
+    try { srv.stdin.write('shutdown\n'); } catch (_) {}
+    await new Promise((r) => setTimeout(r, 200));
+    if (srv.exitCode === null) {
+      try { cp.spawnSync('taskkill', ['/pid', String(srv.pid), '/T', '/F'], { windowsHide: true }); } catch (_) {}
+    }
+    rmrf(tmpRoot);
+  }
+});

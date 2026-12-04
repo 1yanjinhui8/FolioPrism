@@ -138,6 +138,55 @@ test('detectLanguage with localOnly resolves script and Latin languages without 
   assert.ok(ms < 100, 'localOnly detection must be instant (<100ms), got ' + ms + 'ms');
 });
 
+test('parseGoogleBody strips trailing source language code in clients5 flat responses while preserving existing formats', () => {
+  const translator = require('../src/translator');
+  // clients5 真实返回：第二元素是源语言代码，不能拼进译文
+  assert.equal(translator.parseGoogleBody('[["大家早上好","en"]]', 'flat'), '大家早上好');
+  assert.equal(translator.parseGoogleBody('[["Good morning","zh-CN"]]', 'flat'), 'Good morning');
+  assert.equal(translator.parseGoogleBody('[["こんにちは","zh-Hans"]]', 'flat'), 'こんにちは');
+  assert.equal(translator.parseGoogleBody('[["第一句","en"],["第二句","en"]]', 'flat'), '第一句第二句');
+  // 原有格式不能被改坏
+  assert.equal(translator.parseGoogleBody('[["句子1","句子2"]]', 'flat'), '句子1句子2');
+  assert.equal(translator.parseGoogleBody('["译文"]', 'flat'), '译文');
+  assert.equal(translator.parseGoogleBody('[[["你好","Hello",null,null,1]],null,"en"]', 'single'), '你好');
+});
+
+test('resolveDataBaseDir uses LOCALAPPDATA on Windows and XDG on non-Windows platforms', () => {
+  const translator = require('../src/translator');
+  assert.equal(
+    translator.resolveDataBaseDir('win32', { LOCALAPPDATA: 'C:\\LocalApp' }, 'C:\\Users\\demo'),
+    'C:\\LocalApp'
+  );
+  assert.equal(
+    translator.resolveDataBaseDir('win32', {}, 'C:\\Users\\demo'),
+    path.join('C:\\Users\\demo', 'AppData', 'Local')
+  );
+  assert.equal(
+    translator.resolveDataBaseDir('linux', {}, '/home/demo'),
+    path.join('/home/demo', '.local', 'share')
+  );
+  assert.equal(
+    translator.resolveDataBaseDir('linux', { XDG_DATA_HOME: '/srv/xdg' }, '/home/demo'),
+    '/srv/xdg'
+  );
+  assert.equal(
+    translator.resolveDataBaseDir('darwin', {}, '/Users/demo'),
+    path.join('/Users/demo', 'Library', 'Application Support')
+  );
+});
+
+test('dictLookup rejects empty or overlong word with bad-request error naming word', async () => {
+  const translator = require('../src/translator');
+  await assert.rejects(
+    () => translator.dictLookup('   '),
+    (err) => err && err.code === 'bad-request' && /word/.test(err.message)
+  );
+  await assert.rejects(
+    () => translator.dictLookup('a'.repeat(81)),
+    (err) => err && err.code === 'bad-request' && /word/.test(err.message)
+  );
+});
+
 /* ------------------------------------------------------------------ */
 /* 2. server.js + translator.js: 持久化 worker 流式 / 缓存 / 错误 / 清理  */
 /* ------------------------------------------------------------------ */

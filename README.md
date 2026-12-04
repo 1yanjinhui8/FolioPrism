@@ -12,7 +12,7 @@
 ![Local First](https://img.shields.io/badge/Privacy-Local--First-brightgreen?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-yellow?style=flat-square)
 
-**[Download for Windows](https://github.com/1yanjinhui8/FolioPrism/releases/latest)** · [English](#english) · [简体中文](#简体中文)
+**[Download for Windows](https://github.com/Folio-io/FolioPrism/releases/latest)** · [English](#english) · [简体中文](#简体中文)
 
 ![FolioPrism reading an English document in bilingual mode](assets/hero.gif)
 
@@ -78,7 +78,7 @@
 ### Quick Start
 
 ```bash
-git clone https://github.com/1yanjinhui8/FolioPrism.git
+git clone https://github.com/Folio-io/FolioPrism.git
 cd FolioPrism
 npm install
 npm run setup
@@ -269,7 +269,7 @@ Released under the [MIT License](LICENSE). You are free to use, modify, distribu
 ### 快速开始
 
 ```bash
-git clone https://github.com/1yanjinhui8/FolioPrism.git
+git clone https://github.com/Folio-io/FolioPrism.git
 cd FolioPrism
 npm install
 npm run setup
