@@ -22,7 +22,20 @@ const crypto = require('node:crypto');
 const https = require('node:https');
 const http = require('node:http');
 
-const LOCAL_DIR = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+function resolveDataBaseDir(platform, env, homeDir) {
+  const plat = platform || process.platform;
+  const e = env || process.env;
+  const home = homeDir || os.homedir();
+  if (plat === 'win32') {
+    return e.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+  }
+  if (plat === 'darwin') {
+    return e.XDG_DATA_HOME || e.LOCALAPPDATA || path.join(home, 'Library', 'Application Support');
+  }
+  return e.XDG_DATA_HOME || e.LOCALAPPDATA || path.join(home, '.local', 'share');
+}
+
+const LOCAL_DIR = resolveDataBaseDir();
 const APP_DIR = path.join(LOCAL_DIR, 'folioprism');
 const LEGACY_APP_DIR = path.join(LOCAL_DIR, 'media-reader');
 
@@ -582,16 +595,25 @@ function googleEndpoints(text, target) {
 function parseGoogleBody(body, kind) {
   const data = JSON.parse(body);
   if (kind === 'flat') {
-    // clients5: ["译文"] 或 [["句子1","句子2"]]
+    // clients5: ["译文"]、[["大家早上好","en"]] 或 [["句子1","句子2"]]
     if (Array.isArray(data)) {
       if (data.every((x) => typeof x === 'string')) return data.join('');
-      if (Array.isArray(data[0]) && data[0].every((x) => typeof x === 'string')) {
-        return data[0].join('');
+      const LANG_CODE = /^[a-z]{2,3}(-[A-Za-z]{2,4})?$/;
+      if (data.length === 1 && Array.isArray(data[0]) && data[0].every((x) => typeof x === 'string')) {
+        const seg = data[0];
+        if (seg.length === 2 && LANG_CODE.test(seg[1])) return seg[0];
+        return seg.join('');
       }
       if (Array.isArray(data[0])) {
         let s = '';
         for (const row of data) {
-          if (Array.isArray(row) && typeof row[0] === 'string') s += row[0];
+          if (!Array.isArray(row)) continue;
+          if (row.every((x) => typeof x === 'string')) {
+            if (row.length === 2 && LANG_CODE.test(row[1])) s += row[0];
+            else s += row.join('');
+          } else if (typeof row[0] === 'string') {
+            s += row[0];
+          }
         }
         return s;
       }
@@ -1090,8 +1112,12 @@ async function youdaoLookup(word) {
  */
 async function dictLookup(text) {
   const q = String(text || '').replace(/\s+/g, ' ').trim();
-  if (!q) throw new Error('没有要查询的内容');
-  if (q.length > 80) throw new Error('一次最多查询 80 个字符');
+  if (!q) {
+    throw Object.assign(new Error('缺少查询参数 word（没有要查询的内容）'), { code: 'bad-request' });
+  }
+  if (q.length > 80) {
+    throw Object.assign(new Error('参数 word 一次最多查询 80 个字符'), { code: 'bad-request' });
+  }
 
   const key = 'dict|' + config.targetLang + '|' + q.toLowerCase();
   if (textCache.has(key)) {
@@ -3920,5 +3946,7 @@ module.exports = {
   findEdgeTtsPython,
   invalidateToolCache,
   validatePdfLanguages,
+  parseGoogleBody,
+  resolveDataBaseDir,
   PDF2ZH_WRAPPER_SCRIPT,
 };

@@ -182,6 +182,16 @@ function contentTypeFor(p) {
  */
 const INLINE_RAW_EXT = formats.INLINE_RAW_EXT;
 /**
+ * /api/read 仅用于文本/代码/Markdown/HTML 读取；二进制类型直接回 415 并提示走 /api/raw，
+ * 避免把 docx/xlsx/pdf/图片/音视频/压缩包等当成乱码文本返回 200。
+ */
+const BINARY_READ_EXT = new Set([
+  ...INLINE_RAW_EXT,
+  'bin', 'exe', 'dll', 'so', 'dylib', 'zip', '7z', 'rar', 'tar', 'gz', 'bz2', 'xz',
+  'wasm', 'pyc', 'class', 'o', 'obj', 'lib', 'a', 'iso', 'dmg', 'msi', 'apk', 'deb', 'rpm',
+  'db', 'sqlite', 'sqlite3', 'ttf', 'otf', 'woff', 'woff2', 'eot', 'doc', 'ppt', 'epub', 'bcmap',
+]);
+/**
  * 文档里相对引用的资源只允许媒体类型：这个接口只给正文的 <img>/<video>/<audio> 用，
  * 不需要 Office/PDF，收窄后 /api/asset 更不可能被当作任意文件读取通道。
  */
@@ -360,10 +370,10 @@ async function sendFile(req, res, filePath) {
   try {
     stat = await fs.promises.stat(filePath);
   } catch (_) {
-    return sendJson(res, 404, { error: 'file not found', path: filePath });
+    return sendJson(res, 404, { error: 'file not found' });
   }
   if (!stat.isFile()) {
-    return sendJson(res, 404, { error: 'not a file', path: filePath });
+    return sendJson(res, 404, { error: 'not a file' });
   }
 
   const total = stat.size;
@@ -520,6 +530,16 @@ async function readTextSmart(filePath) {
   if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
     return { text: new TextDecoder('utf-16be').decode(buf.subarray(2)), encoding: 'utf-16be', size: st.size };
   }
+  // 未知扩展名的二进制文件：采样前 8 KB 含 NUL 字节即按二进制拒绝
+  const probeLen = Math.min(buf.length, 8192);
+  for (let i = 0; i < probeLen; i++) {
+    if (buf[i] === 0x00) {
+      throw Object.assign(
+        new Error('不支持通过 /api/read 读取二进制文件，请改用 /api/raw'),
+        { code: 'binary-file' }
+      );
+    }
+  }
   try {
     return {
       text: new TextDecoder('utf-8', { fatal: true }).decode(buf),
@@ -647,7 +667,7 @@ function sendUnauthorized(res) {
     res,
     401,
     '需要访问令牌。\n\n' +
-      '请从「FolioPrism 棱阅」快捷方式启动，或在 `node server.js` 的启动输出里\n' +
+      '请从「FolioPrism 棱阅」快捷方式启动，或在 `npm run web` 的启动输出里\n' +
       '打开带 ?token=… 的地址；令牌只用于阻止本机其他程序读取你的文件。\n'
   );
 }
@@ -905,11 +925,29 @@ async function handleRequest(req, res) {
     const p = parsed.searchParams.get('path');
     if (!p) return sendJson(res, 400, { error: 'missing path' });
 
+    const ext = formats.extOf(p);
+    if (BINARY_READ_EXT.has(ext)) {
+      return sendJson(res, 415, {
+        error: '不支持通过 /api/read 读取二进制文件（.' + ext + '），请改用 /api/raw',
+        code: 'binary-file',
+        ext,
+        hint: '/api/raw',
+      });
+    }
+
     let info;
     try {
       info = await readTextSmart(p);
     } catch (e) {
       if (e.code === 'not-file') return sendJson(res, 404, { error: '不是文件: ' + p });
+      if (e.code === 'binary-file') {
+        return sendJson(res, 415, {
+          error: e.message,
+          code: 'binary-file',
+          ext,
+          hint: '/api/raw',
+        });
+      }
       if (e.code === 'too-large') {
         return sendJson(res, 413, {
           error: e.message,
@@ -922,7 +960,6 @@ async function handleRequest(req, res) {
       return sendJson(res, 500, { error: '读取失败: ' + e.message });
     }
 
-    const ext = formats.extOf(p);
     return sendJson(res, 200, {
       path: p,
       dir: formats.dirOf(p) || path.dirname(p),
@@ -1263,10 +1300,14 @@ async function handleRequest(req, res) {
   /* --- 查词：悬停 / 选中单词 --- */
   if (pathname === '/api/dict') {
     const word = parsed.searchParams.get('word') || '';
+    if (!String(word).trim()) {
+      return sendJson(res, 400, { error: '缺少查询参数 word', code: 'bad-request' });
+    }
     try {
       return sendJson(res, 200, await translator.dictLookup(word));
     } catch (e) {
-      return sendJson(res, 502, { error: (e && e.message) || String(e) });
+      const status = e && e.code === 'bad-request' ? 400 : 502;
+      return sendJson(res, status, { error: (e && e.message) || String(e), code: (e && e.code) || '' });
     }
   }
 
@@ -1553,7 +1594,7 @@ module.exports = {
   },
 };
 
-/* 直接 `node server.js` 运行时，行为与以前完全一致 */
+/* 通过 `npm run web`（或 `node src/server/index.js`）直接运行时，行为与以前完全一致 */
 if (require.main === module) {
   start().catch((e) => {
     console.error('启动失败:', (e && e.stack) || e);

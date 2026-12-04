@@ -2,39 +2,21 @@
 
 FolioPrism（棱阅）的版本改动记录。每个版本对应一个 GitHub Release。
 
-## 1.7.0（2026-12-03）
+## 1.7.1（2026-12-04）
 
-第三方库与外部引擎解耦：把「单个库 / 引擎失败 → 文档打不开或交互全失效」改为「能力探测 → 分级降级 → 局部隔离 → 自动回退」，并保持零 CDN、零构建与 Electron / Web 双端一致。
+降低第三方库耦合导致的连带失效，并修复 v1.7.0 空环境测试报告中的问题。
 
-### 渲染与交互
-
-- `highlight.js`、`DOMPurify` 不再硬门控 Markdown / HTML / DOCX 打开；`hljs` 缺失时按纯文本显示代码，`DOMPurify` 缺失或抛错时改用 `basicSanitize()` 白名单消毒。
-- `marked` 缺失或 `parse()` 异常时使用纯 DOM `renderMarkdownFallback()` 语义排版（标题 / 列表 / 代码块 / 分隔线 / 段落），保留目录、双语、朗读与查词。
-- `state.translatable` 改为按真实 DOM 计算；空文档、纯代码文档与 0 译文目标语言文档会自动关闭双语按钮，不再卡在「双语 ✓」。
-- DOCX 解析失败按单文档 `.err-card` 隔离；Excel 提图失败只降级为空图 / 单图占位，不影响表格文字。
-
-### PDF
-
-- 本地 `pdf.js` + `src/shared/pdf_layout.js` 继续承担流式阅读、逐段双语与 PDF 朗读；`loadPdfJs()` 失败会清空缓存 promise 以允许重试，本地失败自动回退 `/api/pdf-pages` 与 `/api/pdf-text`。
-- 后端 `extractPdfText()`、`extractPdfPages()` 与 `engineInfo().toolPython` 统一使用 `findPdf2zhPython()`，支持自定义 `pdf2zhPath` 的同级 Python，不再写死 `%APPDATA%\uv\tools\pdf2zh`。
-
-### 引擎安装
-
-- `POST /api/pdf-engine/install` 与 `startInstall({ target })` 支持 `all` / `pdf2zh` / `edge-tts`；设置弹窗新增独立「安装 / 修复语音引擎」按钮。
-- `pdf2zh` 安装或其依赖修补失败时不再阻断 `edge-tts`；`target=all` 部分失败通过 `meta.partial` 与 `meta.results` 上报，两个状态徽标分别刷新。
-- 组完成标志 `pdf2zhDone` / `edgeTtsDone` 防止后一组中止覆盖已完成组的成功状态。
-
-### PDF 翻译与外部接口
-
-- `PDF2ZH_WRAPPER_SCRIPT` 增加导入保护、BingTranslator API 形状校验与 `[FolioPrism][...]` 标记；包装器不兼容时自动回退原生 `pdf2zh.exe`。
-- 默认 Bing 因鉴权 / 限流失败时自动切换 `-s google` 重试；`buildGoogleFallbackArgs()` 会剥离重复 `-s` / `--service`，失败时给出结构化中文指引。
-- `edge-tts` 私有符号继续保留 Standby WS → Communicate → CLI → `speechSynthesis` 四层降级。
-
-### 测试与文档
-
-- 新增 `test/install_decouple_unit.test.js`（21 项），覆盖安装目标隔离、部分成功、HTTP 路由与设置弹窗状态；`npm test` 共 5 个套件 86 项全部通过。
-- 补充 CDP / 故障注入回归、`README.md` 19 张图片基线，并在 `docs/ARCHITECTURE.md` 记录 `src/shared/pdf_layout.js` 与 `/shared/*` UMD 双端加载。
-- 版本号同步至 `1.7.0`：`package.json`、`package-lock.json`、`installer/FolioPrism.iss`（`AppVersion` / `VersionInfoVersion`）与 `llms.txt`。
+- 放宽渲染库硬门槛：Markdown 只强依赖 `marked`，HTML 不再强依赖 `highlight.js` / `DOMPurify`，DOCX 只强依赖 `mammoth`。
+- `highlight.js` 缺失时代码块按纯文本渲染；`DOMPurify` 缺失时真正启用已有的 `basicSanitize()` 白名单兜底（此前被入口拦截，属死代码）。
+- 可选库缺失只在打开文档时提示一次，不再阻断 Markdown / HTML / DOCX 的打开，也不再连带禁用双语、朗读、查词与目录。
+- 新增回归测试：`test/text_render_unit.test.js` 覆盖「缺少 highlight.js 时 Markdown 仍可打开」。
+- Google（clients5）译文不再带源语言代码尾巴（`大家早上好en` → `大家早上好`），`parseGoogleBody` 在多行响应里同样按语言代码裁剪；默认 Bing 不变。
+- `/api/read` 对 docx / xlsx / pdf / 图片 / 音视频 / 压缩包等二进制返回 `415`（`code: "binary-file"`）并提示改用 `/api/raw`；未知扩展名按前 8 KB 是否含 NUL 字节判定，不再返回 200 + 乱码。
+- `/api/dict` 空词或超长查询返回 `400`（`code: "bad-request"`），错误信息点明参数名 `word`。
+- 静态 404 不再回传本机绝对路径；未授权提示与注释里的 `node server.js` 改为 `npm run web`。
+- 翻译数据目录在非 Windows 平台改用 XDG（macOS 用 `~/Library/Application Support`），单测依赖 Python 时优先探测 `python3`。
+- 版本号同步至 `1.7.1`：`package.json`、`package-lock.json`、`installer/FolioPrism.iss`（`AppVersion` / `VersionInfoVersion`）与 `llms.txt`。
+- 仓库门面：README / CONTRIBUTING / llms.txt 与安装包内链接统一指向 `https://github.com/Folio-io/FolioPrism`，并补充 GitHub topics。
 
 ## 未发布 · 仓库结构重构
 
@@ -80,7 +62,12 @@ PDF 流式阅读、译文朗读，以及把 PDF 文本抽取从 `pdf2zh` 解耦�
 - 纯 Node.js 环境下加载 `src/main` 不再隐式 `require('electron')`，避免并行测试触发 Electron 二进制下载 / 解压冲突。
 - `npm run verify` 增加对 `/shared/pdf_layout.js`、`/vendor/pdf.min.mjs`、`/vendor/pdf.worker.min.mjs` 的静态资源检查。
 
+### 文档
+
+- 新增 `docs/THIRD_PARTY_COUPLING_AUDIT_2026-11-29.md`：第三方库与外部引擎的耦合 / 连带失效审计，并据此推进了本次 PDF.js 解耦。
+
 ## 1.5.3
+
 
 PDF 阅读体验与翻译稳定性修复。
 

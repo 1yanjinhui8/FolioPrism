@@ -5,7 +5,7 @@
 ## 开发环境
 
 ```bash
-git clone https://github.com/1yanjinhui8/FolioPrism.git
+git clone https://github.com/Folio-io/FolioPrism.git
 cd FolioPrism
 npm install
 npm run setup     # 必须：把前端库复制到 src/renderer/vendor

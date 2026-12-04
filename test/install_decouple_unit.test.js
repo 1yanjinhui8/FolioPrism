@@ -13,8 +13,6 @@ const { PassThrough } = require('node:stream');
 const ROOT_DIR = path.resolve(__dirname, '..');
 const TRANSLATOR_PATH = require.resolve('../src/translator');
 const SERVER_PATH = path.join(ROOT_DIR, 'src', 'server', 'index.js');
-/** uv 工具环境里的 Python 可执行文件名（Windows 带 .exe，Linux/macOS 不带） */
-const PY_NAME = process.platform === 'win32' ? 'python.exe' : 'python';
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -117,7 +115,7 @@ async function withIsolatedTranslator(options, fn) {
       return tk;
     }
     if (
-      (cmdLower.endsWith('python.exe') || cmdLower.endsWith('python')) &&
+      cmdLower.endsWith('python.exe') &&
       Array.isArray(args) &&
       args[0] === '-u' &&
       args[1] === '-c'
@@ -285,7 +283,7 @@ test('target=all: pdf2zh step-0 exit 1 skips dep-patch and still installs edge-t
               path.join(ctx.appData, 'uv', 'tools', 'edge-tts', 'Scripts', 'edge-tts.exe')
             );
             ctx.ensureFile(
-              path.join(ctx.appData, 'uv', 'tools', 'edge-tts', 'Scripts', PY_NAME)
+              path.join(ctx.appData, 'uv', 'tools', 'edge-tts', 'Scripts', 'python.exe')
             );
             child.exitCode = 0;
             child.emit('close', 0);
@@ -347,7 +345,7 @@ test('target=all: pdf2zh child error event skips dep-patch, settles once, and st
               path.join(ctx.appData, 'uv', 'tools', 'edge-tts', 'Scripts', 'edge-tts.exe')
             );
             ctx.ensureFile(
-              path.join(ctx.appData, 'uv', 'tools', 'edge-tts', 'Scripts', PY_NAME)
+              path.join(ctx.appData, 'uv', 'tools', 'edge-tts', 'Scripts', 'python.exe')
             );
           }
           child.exitCode = 0;
@@ -385,7 +383,7 @@ test('target=all: pdf2zh ok + dep-patch fail still installs edge-tts and marks r
               path.join(ctx.appData, 'uv', 'tools', 'pdf2zh', 'Scripts', 'pdf2zh.exe')
             );
             ctx.ensureFile(
-              path.join(ctx.appData, 'uv', 'tools', 'pdf2zh', 'Scripts', PY_NAME)
+              path.join(ctx.appData, 'uv', 'tools', 'pdf2zh', 'Scripts', 'python.exe')
             );
             child.exitCode = 0;
             child.emit('close', 0);
@@ -402,7 +400,7 @@ test('target=all: pdf2zh ok + dep-patch fail still installs edge-tts and marks r
               path.join(ctx.appData, 'uv', 'tools', 'edge-tts', 'Scripts', 'edge-tts.exe')
             );
             ctx.ensureFile(
-              path.join(ctx.appData, 'uv', 'tools', 'edge-tts', 'Scripts', PY_NAME)
+              path.join(ctx.appData, 'uv', 'tools', 'edge-tts', 'Scripts', 'python.exe')
             );
             child.exitCode = 0;
             child.emit('close', 0);
@@ -442,7 +440,7 @@ test('target=edge-tts installs only edge-tts, never invokes pdf2zh or pip, and w
               path.join(ctx.appData, 'uv', 'tools', 'edge-tts', 'Scripts', 'edge-tts.exe')
             );
             ctx.ensureFile(
-              path.join(ctx.appData, 'uv', 'tools', 'edge-tts', 'Scripts', PY_NAME)
+              path.join(ctx.appData, 'uv', 'tools', 'edge-tts', 'Scripts', 'python.exe')
             );
           }
           child.exitCode = 0;
@@ -482,7 +480,7 @@ test('target=pdf2zh runs only pdf2zh + dynamic findPdf2zhPython() dep-patch desp
             // 安装到非默认目录（%USERPROFILE%\.local\bin），且在 step 0 之前不存在
             ctx.ensureFile(path.join(ctx.userProfile, '.local', 'bin', 'pdf2zh.exe'));
             customPythonPath = ctx.ensureFile(
-              path.join(ctx.userProfile, '.local', 'bin', PY_NAME)
+              path.join(ctx.userProfile, '.local', 'bin', 'python.exe')
             );
           }
           child.exitCode = 0;
@@ -560,7 +558,7 @@ test('R1-C5: target=all preserves results.pdf2zh.ok=true when group 1 completes 
         process.nextTick(() => {
           if (args.includes('pdf2zh')) {
             ctx.ensureFile(path.join(ctx.appData, 'uv', 'tools', 'pdf2zh', 'Scripts', 'pdf2zh.exe'));
-            ctx.ensureFile(path.join(ctx.appData, 'uv', 'tools', 'pdf2zh', 'Scripts', PY_NAME));
+            ctx.ensureFile(path.join(ctx.appData, 'uv', 'tools', 'pdf2zh', 'Scripts', 'python.exe'));
           }
           child.exitCode = 0;
           child.emit('close', 0);

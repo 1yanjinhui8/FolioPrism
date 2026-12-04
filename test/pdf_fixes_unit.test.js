@@ -1419,8 +1419,24 @@ test('R2.2c & R1-C1: extractPdfText, extractPdfPages, and engineInfo resolve cus
   );
 });
 
-test('R2.2a: PDF2ZH_WRAPPER_SCRIPT isolates missing/incompatible pdf2zh and tags Bing auth failures', () => {
-  const py = translator.findPdf2zhPython() || translator.findEdgeTtsPython() || 'python';
+function findSystemPython() {
+  const candidates = process.platform === 'win32'
+    ? [translator.findPdf2zhPython(), translator.findEdgeTtsPython(), 'python', 'python3']
+    : [translator.findPdf2zhPython(), translator.findEdgeTtsPython(), 'python3', 'python'];
+  for (const cand of candidates) {
+    if (!cand) continue;
+    const probe = cp.spawnSync(cand, ['--version'], { encoding: 'utf8', windowsHide: true });
+    if (!probe.error && probe.status === 0) return cand;
+  }
+  return '';
+}
+
+test('R2.2a: PDF2ZH_WRAPPER_SCRIPT isolates missing/incompatible pdf2zh and tags Bing auth failures', (t) => {
+  const py = findSystemPython();
+  if (!py) {
+    t.skip('python3/python not installed on host');
+    return;
+  }
   const runPy = (driverCode) =>
     cp.spawnSync(py, ['-c', driverCode], {
       input: translator.PDF2ZH_WRAPPER_SCRIPT,
@@ -1596,8 +1612,12 @@ test('R2.2a: PDF2ZH_WRAPPER_SCRIPT isolates missing/incompatible pdf2zh and tags
   assert.ok(resMissingReq.stdout.includes('NATIVE_MAIN_RAN'));
 });
 
-test('R2.2a: real wrapper Bing-auth stderr (and dual-tag defense) routes directly to -s google without wasting bing-native retry', async () => {
-  const py = translator.findPdf2zhPython() || translator.findEdgeTtsPython() || 'python';
+test('R2.2a: real wrapper Bing-auth stderr (and dual-tag defense) routes directly to -s google without wasting bing-native retry', async (t) => {
+  const py = findSystemPython();
+  if (!py) {
+    t.skip('python3/python not installed on host');
+    return;
+  }
   const driver = [
     'import sys, types',
     'pkg = types.ModuleType("pdf2zh")',
