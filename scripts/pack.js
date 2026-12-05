@@ -33,9 +33,11 @@ function shouldIgnore(relPath) {
   const first = '/' + relPath.split('/').filter(Boolean)[0];
   if (!ROOT_ALLOW.includes(first)) return true;
 
-  // src/ 下只排除开发期目录：测试与文档不在 src 内，这里留一个保险
+  // src/ 下只排除开发期目录与 Python 字节码缓存
   if (first === '/src') {
-    return /^\/src\/(test|docs)(\/|$)/.test(relPath);
+    if (/^\/src\/(test|docs)(\/|$)/.test(relPath)) return true;
+    if (/(^|\/)__pycache__(\/|$)/.test(relPath) || /\.pyc$/i.test(relPath)) return true;
+    return false;
   }
   return false;
 }

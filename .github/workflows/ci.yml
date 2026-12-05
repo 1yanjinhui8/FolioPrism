@@ -37,6 +37,14 @@ jobs:
       - name: Copy browser libraries into src/renderer/vendor
         run: npm run setup
 
+      - name: Check Python scripts syntax
+        shell: pwsh
+        run: |
+          $env:PYTHONPYCACHEPREFIX = Join-Path $env:RUNNER_TEMP "pycache"
+          $files = Get-ChildItem src/translator/python/*.py | ForEach-Object { $_.FullName }
+          if (-not $files) { throw "No Python scripts found under src/translator/python/" }
+          python -m py_compile @files
+
       - name: Unit tests
         run: npm test
 
@@ -66,6 +74,10 @@ jobs:
 
       - name: Copy browser libraries into src/renderer/vendor
         run: npm run setup
+
+      - name: Check Python scripts syntax
+        run: |
+          PYTHONPYCACHEPREFIX="${RUNNER_TEMP:-/tmp}/pycache" python3 -m py_compile src/translator/python/*.py
 
       - name: Unit tests
         run: npm test

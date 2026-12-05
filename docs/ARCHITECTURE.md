@@ -8,8 +8,22 @@ FolioPrism 是一个本地优先的桌面阅读器：Electron 只负责窗口与
 src/
   main/index.js        Electron 主进程：窗口、菜单、单实例、文件关联、IPC
   preload/index.js     contextBridge 暴露给页面的最小接口（window.readerNative）
-  server/index.js      本地 HTTP 服务：鉴权、静态资源、文件浏览、Range、翻译/TTS/PDF 接口
-  translator/index.js  翻译（Bing/Google/OpenAI）、查词、Edge TTS、pdf2zh、缓存清理、uv 安装
+  server/              本地 HTTP 服务（零第三方依赖，严格单向分层）
+    index.js           薄总装入口：CLI 参数、HTTP 服务生命周期与总装配
+    http_utils.js      JSON/纯文本响应、请求体解析、并发限流与批量异步日志
+    auth.js            本机访问令牌、HttpOnly Cookie、一次性票据、DNS 重绑定与 CSRF 防护
+    files.js           safeJoin 路径校验、MIME 策略、Range 传输、编码探测与递归找图
+    routes/            按业务域拆分的路由处理器（static.js / files.js / translate.js）
+  translator/          服务端翻译、查词、语音与 PDF 引擎（工厂装配，严格单向分层）
+    index.js           薄总装入口，对外统一导出全部 37 个接口
+    http.js            无状态 HTTP 请求、重试、重定向跟踪与并发限流
+    config.js          数据目录迁移、语言表、配置持久化与 safeStorage 加密管理
+    runtime.js         外部工具探测缓存、子进程生命周期、任务进度表与过期缓存清理
+    engines.js         Bing/Google/OpenAI 文本翻译、缓存、有道查词与语言检测
+    tts.js             Edge TTS 常驻 Worker 守护、CLI 回退与流式音频缓存
+    pdf.js             PDF 文本/分栏抽取与 pdf2zh 翻译三段自动回退
+    installer.js       uv 独立解耦安装 pdf2zh / edge-tts 与依赖版本修正
+    python/            独立 Python 脚本（tts_worker.py / pdf2zh_wrapper.py / pdf_pages_extract.py）
   shared/formats.js    前后端共享的格式注册表（UMD：Node require 与浏览器 <script> 同一份）
   shared/pdf_layout.js PDF 版面重构引擎（UMD：多栏 X-Y Cut、首字下沉、断词拼接，供前端流式阅读与单测复用）
   renderer/            纯前端，无构建步骤

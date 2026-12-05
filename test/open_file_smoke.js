@@ -113,8 +113,27 @@ async function run() {
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fp-open-smoke-'));
   const userDataDir = path.join(tmpDir, 'userdata');
+  const isolatedLocalAppData = path.join(tmpDir, 'localappdata');
+  const isolatedAppDir = path.join(isolatedLocalAppData, 'folioprism');
+  const isolatedConfigFile = path.join(isolatedAppDir, 'config.json');
   const fixturesDir = path.join(tmpDir, 'fixtures');
   fs.mkdirSync(fixturesDir, { recursive: true });
+  fs.mkdirSync(isolatedAppDir, { recursive: true });
+
+  // P0-3 预置一份旧版明文 config.json，验证桌面端启动后自动迁移为系统级 safeStorage 密文
+  const legacySmokeSecret = 'sk-legacy-smoke-plaintext-98765';
+  fs.writeFileSync(
+    isolatedConfigFile,
+    JSON.stringify({
+      service: 'bing',
+      openai: {
+        baseUrl: 'https://api.deepseek.com/v1',
+        apiKey: legacySmokeSecret,
+        model: 'deepseek-chat',
+      },
+    }, null, 2),
+    'utf8'
+  );
 
   const utf8Txt = path.join(fixturesDir, 'utf8.txt');
   const utf8BomTxt = path.join(fixturesDir, 'utf8_bom.txt');
@@ -131,6 +150,8 @@ async function run() {
   const sampleGitignore = path.join(fixturesDir, '.gitignore');
   const sampleEnv = path.join(fixturesDir, '.env');
   const sampleWav = path.join(fixturesDir, 'sample.wav');
+  const sampleCsv = path.join(fixturesDir, 'sample.csv');
+  const sampleXlsx = path.join(fixturesDir, 'sample.xlsx');
 
   fs.writeFileSync(utf8Txt, 'UTF-8 提交说明：Hello FolioPrism\n第二行正文', 'utf8');
   fs.writeFileSync(
@@ -161,6 +182,21 @@ async function run() {
   fs.writeFileSync(sampleLicense, 'MIT License\nCopyright (c) 2026 YJH\n', 'utf8');
   fs.writeFileSync(sampleGitignore, 'node_modules/\ndist/\nruntime.log\n', 'utf8');
   fs.writeFileSync(sampleEnv, 'READER_PORT=7788\nREADER_MODE=local\n', 'utf8');
+  fs.writeFileSync(sampleCsv, 'Item,Value\nAlpha,100\nBeta,200\n', 'utf8');
+  {
+    const XLSX = require('xlsx');
+    const wb = XLSX.utils.book_new();
+    const ws1 = XLSX.utils.aoa_to_sheet([
+      ['科目', '一季度', '二季度'],
+      ['研发', 12, 24],
+      ['合计', 36, ''],
+    ]);
+    ws1['!merges'] = [{ s: { r: 2, c: 1 }, e: { r: 2, c: 2 } }];
+    const ws2 = XLSX.utils.aoa_to_sheet([['标签', '状态'], ['xlsx-0.20.3', 'OK']]);
+    XLSX.utils.book_append_sheet(wb, ws1, '总览');
+    XLSX.utils.book_append_sheet(wb, ws2, '核验');
+    fs.writeFileSync(sampleXlsx, XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }));
+  }
 
   // 生成一段合法的最小 RIFF WAVE PCM 音频头（8kHz 单声道 8-bit 静音）
   const wavSamples = 400;
@@ -204,7 +240,15 @@ async function run() {
     appProc = cp.spawn(
       exePath,
       [...spawnArgs, '--remote-debugging-port=' + CDP_PORT, '--user-data-dir=' + userDataDir],
-      { cwd: spawnCwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+      {
+        cwd: spawnCwd,
+        env: Object.assign({}, process.env, {
+          LOCALAPPDATA: isolatedLocalAppData,
+          XDG_DATA_HOME: isolatedLocalAppData,
+        }),
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }
     );
 
     let targets = null;
@@ -236,6 +280,75 @@ async function run() {
       await sleep(100);
     }
     assert.equal(ready, true, 'window.__reader must become ready');
+
+    // P0-1: 真实 Electron 沙箱与 preload 通道检查
+    const sandboxState = await cdp.eval(`
+      (async () => {
+        const native = window.readerNative;
+        const info = native && typeof native.appInfo === 'function' ? await native.appInfo() : null;
+        return {
+          isElectron: Boolean(native && native.isElectron),
+          hasPathForFile: Boolean(native && typeof native.pathForFile === 'function'),
+          hasSystemTextScale: Boolean(native && typeof native.systemTextScale === 'function'),
+          hasNodeRequire: typeof window.require !== 'undefined',
+          hasNodeProcess: typeof window.process !== 'undefined',
+          appName: info && info.name,
+        };
+      })()
+    `);
+    assert.equal(sandboxState.isElectron, true, 'P0-1: window.readerNative.isElectron must be true under sandbox');
+    assert.equal(sandboxState.hasPathForFile, true, 'P0-1: pathForFile must be exposed under sandbox');
+    assert.equal(sandboxState.hasSystemTextScale, true, 'P0-1: systemTextScale must be exposed under sandbox');
+    assert.equal(sandboxState.hasNodeRequire, false, 'P0-1: renderer must not expose window.require');
+    assert.equal(sandboxState.hasNodeProcess, false, 'P0-1: renderer must not expose window.process');
+    assert.equal(sandboxState.appName, 'FolioPrism', 'P0-1: appInfo IPC must work under sandbox');
+    console.log('PASS [' + (PACKAGED ? 'packaged' : 'source') + '] P0-1 Electron sandbox + preload IPC');
+
+    // P0-3: 真实 Electron safeStorage 加密落盘与旧明文自动迁移检查
+    const migratedRaw = fs.readFileSync(isolatedConfigFile, 'utf8');
+    assert.equal(
+      migratedRaw.includes(legacySmokeSecret),
+      false,
+      'P0-3: legacy plaintext apiKey must be migrated out of config.json on Electron startup'
+    );
+    const migratedDisk = JSON.parse(migratedRaw);
+    assert.equal(migratedDisk.openai.apiKey, '', 'P0-3: plaintext openai.apiKey on disk must be empty');
+    assert.ok(migratedDisk.openai.apiKeyEncrypted, 'P0-3: apiKeyEncrypted must be persisted on disk');
+    assert.equal(migratedDisk.openai.apiKeyEncoding, 'safeStorage-v1');
+
+    const cfgAfterBoot = await cdp.eval(`fetch('/api/translate/config').then((r) => r.json())`);
+    assert.equal(cfgAfterBoot.openai.hasKey, true, 'P0-3: migrated encrypted key must load into memory');
+    assert.equal(cfgAfterBoot.openai.keyStorage, 'encrypted', 'P0-3: keyStorage must be encrypted in Electron');
+    assert.equal(cfgAfterBoot.openai.encryptionAvailable, true, 'P0-3: safeStorage must be available in Electron');
+    assert.equal(JSON.stringify(cfgAfterBoot).includes(legacySmokeSecret), false, 'P0-3: API must never return plaintext key');
+
+    const updatedSmokeSecret = 'sk-desktop-new-secret-54321';
+    const cfgAfterSave = await cdp.eval(`
+      fetch('/api/translate/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ openai: { apiKey: ${JSON.stringify(updatedSmokeSecret)} } })
+      }).then((r) => r.json())
+    `);
+    assert.equal(cfgAfterSave.openai.hasKey, true);
+    assert.equal(cfgAfterSave.openai.keyStorage, 'encrypted');
+    const savedRaw = fs.readFileSync(isolatedConfigFile, 'utf8');
+    assert.equal(savedRaw.includes(updatedSmokeSecret), false, 'P0-3: newly saved key must not appear in plaintext in config.json');
+    assert.ok(JSON.parse(savedRaw).openai.apiKeyEncrypted);
+
+    const cfgAfterClear = await cdp.eval(`
+      fetch('/api/translate/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ openai: { apiKey: '' } })
+      }).then((r) => r.json())
+    `);
+    assert.equal(cfgAfterClear.openai.hasKey, false);
+    assert.equal(cfgAfterClear.openai.keyStorage, 'none');
+    const clearedDisk = JSON.parse(fs.readFileSync(isolatedConfigFile, 'utf8'));
+    assert.equal(clearedDisk.openai.apiKey, '');
+    assert.equal(clearedDisk.openai.apiKeyEncrypted, undefined);
+    console.log('PASS [' + (PACKAGED ? 'packaged' : 'source') + '] P0-3 Electron safeStorage migration & encrypted persistence');
 
     // 验证顶栏视图/文件/路径栏已按方案精简、全文件夹树与右侧栏已移除、目录已移入左侧边栏
     const layoutState = await cdp.eval(`
@@ -423,6 +536,127 @@ async function run() {
     assert.ok(webLocalRes.text.includes('Web File API 本地预览内容'));
     assert.ok(webLocalRes.crumb.includes('web_local_preview.txt'));
     console.log('PASS [' + (PACKAGED ? 'packaged' : 'source') + '] Web File API local preview');
+
+    // P0-2: 真实 Chromium 渲染多 Sheet .xlsx（含合并单元格）与 .csv
+    const xlsxRes = await cdp.eval(`
+      (async () => {
+        const ok = await window.__reader.openFile(${JSON.stringify(sampleXlsx)});
+        const c = document.querySelector('#content');
+        const tabs = Array.from(c.querySelectorAll('.sheet-tab')).map((b) => b.textContent);
+        const hasColSpan = Array.from(c.querySelectorAll('td')).some((td) => td.colSpan === 2);
+        const sheet1Text = c.textContent || '';
+        const tab2 = c.querySelectorAll('.sheet-tab')[1];
+        if (tab2) tab2.click();
+        const sheet2Text = c.textContent || '';
+        const okCsv = await window.__reader.openFile(${JSON.stringify(sampleCsv)});
+        const csvText = c.textContent || '';
+        return {
+          ok,
+          okCsv,
+          errCards: c.querySelectorAll('.err-card').length,
+          tabs,
+          hasColSpan,
+          sheet1Text,
+          sheet2Text,
+          csvText,
+        };
+      })()
+    `);
+    assert.equal(xlsxRes.ok, true, 'P0-2: .xlsx openFile must return true');
+    assert.equal(xlsxRes.okCsv, true, 'P0-2: .csv openFile must return true');
+    assert.equal(xlsxRes.errCards, 0, 'P0-2: spreadsheet rendering must not show .err-card');
+    assert.deepStrictEqual(xlsxRes.tabs, ['总览', '核验']);
+    assert.equal(xlsxRes.hasColSpan, true, 'P0-2: merged cell colSpan must render');
+    assert.ok(xlsxRes.sheet1Text.includes('研发'));
+    assert.ok(xlsxRes.sheet2Text.includes('xlsx-0.20.3'));
+    assert.ok(xlsxRes.csvText.includes('Alpha') && xlsxRes.csvText.includes('200'));
+    console.log('PASS [' + (PACKAGED ? 'packaged' : 'source') + '] P0-2 SheetJS 0.20.3 .xlsx/.csv rendering');
+
+    // P0-4: 真实 Chromium DOMParser 环境下验证 basicSanitize() 防 XSS / mXSS / <form> DOM Clobbering
+    const xssRes = await cdp.eval(`
+      (async () => {
+        window.__xssFired = 0;
+        const origDP = window.DOMPurify;
+        const origLibDP = window.__reader.lib.dompurify;
+        window.DOMPurify = undefined;
+        window.__reader.lib.dompurify = null;
+        try {
+          const payloads = [
+            '<svg onload="window.__xssFired++"><script>window.__xssFired++</script></svg><p>ok-svg</p>',
+            '<svg/onload=window.__xssFired++></svg><p>ok-svg2</p>',
+            '<math><mtext><table><mglyph><style><!--</style><img title="--&gt;&lt;img src=1 onerror=window.__xssFired++&gt;">',
+            '<a href="JaVaScRiPt:window.__xssFired++">case</a>',
+            '<a href="&#106;&#97;vascript:window.__xssFired++">entity</a>',
+            '<a href="java&#x09;script:window.__xssFired++">tab</a>',
+            '<a href="data:text/html,<script>window.__xssFired++</script>">datahtml</a>',
+            '<img src="data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9d2luZG93Ll9feHNzRmlyZWQrKz4=">',
+            '<template><script>window.__xssFired++</script><img src=x onerror="window.__xssFired++"></template>',
+            '<style>body{background:url(javascript:window.__xssFired++)}</style>',
+            '<xmp><img src=x onerror="window.__xssFired++"></xmp><noembed><script>window.__xssFired++</script></noembed><title><img src=x onerror="window.__xssFired++"></title><p>safe-chromium-prose</p>'
+          ];
+          const clobberPayload =
+            '<form><input name="localName"><input name="nodeType"><input name="childNodes"><input name="attributes"><img src=x onerror="window.__xssFired++">leaked-form</form><p>after-form</p>';
+
+          const host = document.createElement('div');
+          host.style.display = 'none';
+          document.body.appendChild(host);
+
+          const outputs = [];
+          for (const p of payloads) {
+            const clean = window.__reader.basicSanitize(p);
+            outputs.push(clean);
+            const box = document.createElement('div');
+            box.innerHTML = clean;
+            host.appendChild(box);
+          }
+
+          const clobberClean = window.__reader.basicSanitize(clobberPayload);
+          const clobberBox = document.createElement('div');
+          clobberBox.innerHTML = clobberClean;
+          host.appendChild(clobberBox);
+
+          await new Promise((r) => setTimeout(r, 80));
+          const forbiddenTags = host.querySelectorAll('script, svg, math, iframe, style, template, form, object, embed, xmp, noembed, title').length;
+          let inlineHandlers = 0;
+          let badUrls = 0;
+          host.querySelectorAll('*').forEach((el) => {
+            for (const a of Array.from(el.attributes)) {
+              if (/^on/i.test(a.name)) inlineHandlers++;
+              if ((a.name === 'href' || a.name === 'src') && /^\\s*(javascript|vbscript|data:text\\/html|data:image\\/svg)/i.test(a.value)) {
+                badUrls++;
+              }
+            }
+          });
+          const hasLeakedForm = clobberBox.textContent.includes('leaked-form');
+          const hasAfterForm = clobberBox.textContent.includes('after-form');
+          const hasSafeText = host.textContent.includes('safe-chromium-prose');
+          host.remove();
+          return {
+            xssFired: window.__xssFired,
+            forbiddenTags,
+            inlineHandlers,
+            badUrls,
+            hasLeakedForm,
+            hasAfterForm,
+            hasSafeText,
+            clobberClean,
+            clean: outputs.join('\\n'),
+          };
+        } finally {
+          window.DOMPurify = origDP;
+          window.__reader.lib.dompurify = origLibDP;
+          delete window.__xssFired;
+        }
+      })()
+    `);
+    assert.equal(xssRes.xssFired, 0, 'P0-4: zero XSS scripts may execute in real Chromium');
+    assert.equal(xssRes.forbiddenTags, 0, 'P0-4: zero forbidden tags may survive basicSanitize: ' + xssRes.clean);
+    assert.equal(xssRes.inlineHandlers, 0, 'P0-4: zero inline event handlers may survive: ' + xssRes.clean);
+    assert.equal(xssRes.badUrls, 0, 'P0-4: zero dangerous URLs may survive: ' + xssRes.clean);
+    assert.equal(xssRes.hasLeakedForm, false, 'P0-4: <form> DOM clobbering must be dropped cleanly in Chromium: ' + xssRes.clobberClean);
+    assert.equal(xssRes.hasAfterForm, true, 'P0-4: sibling after dropped <form> must survive: ' + xssRes.clobberClean);
+    assert.equal(xssRes.hasSafeText, true, 'P0-4: safe prose must be preserved');
+    console.log('PASS [' + (PACKAGED ? 'packaged' : 'source') + '] P0-4 Real Chromium basicSanitize XSS & DOM-clobbering guard');
 
     // 本地 PDF.js 流式阅读验证（无需安装 pdf2zh，验证 worker 加载与零 CSP/控制台报错）
     const samplePdf = path.join(ROOT_DIR, '02-The-Unreasonable-Effectiveness-of-Data.pdf');

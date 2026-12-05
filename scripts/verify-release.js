@@ -63,6 +63,7 @@ function listSourceFiles() {
     }
     for (const e of entries) {
       if (e.name === 'vendor') continue; // 由 npm run setup 生成，不在 git 里
+      if (e.name === '__pycache__' || /\.pyc$/i.test(e.name)) continue;
       const rel = relDir ? relDir + '/' + e.name : e.name;
       if (e.isDirectory()) walk(path.join(absDir, e.name), rel);
       else if (e.isFile()) out.push('src/' + rel);
