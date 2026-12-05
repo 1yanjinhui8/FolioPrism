@@ -2,6 +2,28 @@
 
 FolioPrism（棱阅）的版本改动记录。每个版本对应一个 GitHub Release。
 
+## 1.8.0（2026-12-05）
+
+安全加固与核心模块化重构；对外 HTTP API、Electron IPC 与用户可见行为保持不变。
+
+### 安全与依赖
+
+- 渲染进程启用 Chromium 沙箱（`webPreferences.sandbox: true`），preload 仅使用 `contextBridge` / `ipcRenderer` / `webUtils`，无 Node API 依赖。
+- `xlsx` 从停止维护且存在已知 Prototype Pollution / ReDoS 风险的 `0.18.5` 迁移至 SheetJS 官方 `0.20.3` tarball；多 Sheet、合并单元格、CSV、旧版 `.xls`、WPS `=DISPIMG(...)` 与浮动图片回归全部通过。
+- OpenAI 兼容接口 API Key 在桌面端改用 Electron `safeStorage` 系统级加密落盘，旧明文配置自动迁移；纯 Web 模式降级明文存储并在设置面板明确提示，桌面端密文在 Web 模式只读不覆盖。
+- 加固 DOMPurify 不可用时的 `basicSanitize()` 兜底（原生原型 getter 与 `<form>` DOM Clobbering 防御、非 HTML 命名空间拦截、危险标签与 URL 协议白名单收紧），并补齐 XSS / mXSS 矩阵与真实 Chromium 冒烟测试。
+
+### 模块化拆分（零构建、零新增运行时依赖）
+
+- 渲染层：`src/renderer/app.js` 从 6,770 行降至 516 行，按 `core/` / `renderers/` / `features/` 拆为 22 个原生 ES Module，全部 ≤ 800 行，保持 `window.__reader` 公共契约。
+- 翻译层：`src/translator/index.js` 从 4,149 行降至 89 行，拆为 `http` / `config` / `runtime` / `engines` / `tts` / `pdf` / `installer` 模块；内嵌 Python 抽离为 `src/translator/python/` 下 3 个独立脚本，CI 增加 `py_compile` 语法门禁。
+- 服务层：`src/server/index.js` 从 1,609 行降至 329 行，拆为 `http_utils` / `auth` / `files` 与 `routes/`，保持零第三方依赖；同时修复 `/api/raw` 在同时携带 `path` 与伪造 `ticket` 时可绕过令牌校验的鉴权边界。
+- 新增架构守卫与安全边界测试：前端/后端模块零循环依赖、严格单向分层、单文件 ≤ 800 行、磁盘无孤立模块，以及 DNS 重绑定 / 跨站 Origin / 未授权 / 一次性票据 / Range / `safeJoin` 实时 HTTP 用例。
+
+### 验证
+
+- `npm test` 全部通过、`npm run verify` 8/8、源码版与打包版冒烟 21/21；打包版 `verify:dist` 逐个校验 `app.asar` 内核心源码 SHA256 一致。
+
 ## 1.7.1（2026-12-04）
 
 降低第三方库耦合导致的连带失效，并修复 v1.7.0 空环境测试报告中的问题。

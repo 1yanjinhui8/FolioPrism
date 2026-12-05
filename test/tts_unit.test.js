@@ -8,6 +8,7 @@ const os = require('node:os');
 const cp = require('node:child_process');
 const http = require('node:http');
 const vm = require('node:vm');
+const { loadRendererIntoSandbox } = require('./helpers/load_renderer');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 
@@ -613,7 +614,7 @@ function loadFrontendHarness() {
   sandbox.setPlayBehavior = (b) => { audioPlayBehavior = b; };
 
   vm.runInNewContext(formatsCode, sandbox, { filename: 'src/shared/formats.js' });
-  vm.runInNewContext(code, sandbox, { filename: 'src/renderer/app.js' });
+  loadRendererIntoSandbox(sandbox);
   return { sandbox, fetchCalls, audioInstances, speechCalls, getEl };
 }
 
@@ -2182,7 +2183,7 @@ function createBilingualTtsHarness(opts) {
   sandbox.window.scrollTo = () => {};
 
   vm.runInNewContext(formatsCode, sandbox, { filename: 'src/shared/formats.js' });
-  vm.runInNewContext(code, sandbox, { filename: 'src/renderer/app.js' });
+  loadRendererIntoSandbox(sandbox);
   return { sandbox, rootDoc, content: fixedIds.content, audioInstances, translateRequests, ttsPrefetchCalls };
 }
 

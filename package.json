@@ -1,6 +1,6 @@
 {
   "name": "folioprism",
-  "version": "1.7.1",
+  "version": "1.8.0",
   "private": true,
   "license": "MIT",
   "description": "FolioPrism（棱阅）：本地优先的多媒体文档与双语阅读工作台，支持 Markdown / PDF / Office / 代码与音视频",
@@ -27,7 +27,7 @@
     "mammoth": "^1.8.0",
     "marked": "^15.0.0",
     "pdfjs-dist": "^6.5.438",
-    "xlsx": "^0.18.5"
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   },
   "devDependencies": {
     "@electron/asar": "^4.3.1",

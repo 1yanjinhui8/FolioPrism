@@ -9,12 +9,14 @@ const cp = require('node:child_process');
 const http = require('node:http');
 const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
+const { loadRendererIntoSandbox } = require('./helpers/load_renderer');
+
+/** uv 工具环境里的 Python 可执行文件名（Windows 带 .exe，Linux/macOS 不带） */
+const PY_NAME = process.platform === 'win32' ? 'python.exe' : 'python';
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const TRANSLATOR_PATH = require.resolve('../src/translator');
 const SERVER_PATH = path.join(ROOT_DIR, 'src', 'server', 'index.js');
-/** uv 工具环境里的 Python 可执行文件名（Windows 带 .exe，Linux/macOS 不带） */
-const PY_NAME = process.platform === 'win32' ? 'python.exe' : 'python';
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -1068,6 +1070,8 @@ function createModalDomHarness(opts) {
     'tm-service': new MockElement('SELECT', 'tm-service'),
     'tm-base': new MockElement('INPUT', 'tm-base'),
     'tm-key': new MockElement('INPUT', 'tm-key'),
+    'tm-key-state': new MockElement('SPAN', 'tm-key-state'),
+    'tm-key-clear': new MockElement('BUTTON', 'tm-key-clear'),
     'tm-model': new MockElement('INPUT', 'tm-model'),
     'tm-src-lang': new MockElement('SELECT', 'tm-src-lang'),
     'tm-tgt-lang': new MockElement('SELECT', 'tm-tgt-lang'),
@@ -1198,7 +1202,7 @@ function createModalDomHarness(opts) {
   sandbox.DOMPurify = { sanitize: (html) => html };
 
   vm.runInNewContext(formatsCode, sandbox, { filename: 'src/shared/formats.js' });
-  vm.runInNewContext(appCode, sandbox, { filename: 'src/renderer/app.js' });
+  loadRendererIntoSandbox(sandbox);
 
   function getToasts() {
     return fixedIds.toast.childNodes.map((n) => ({
@@ -1810,4 +1814,60 @@ test('Modal UI: starting #tm-install-tts while previous poll refreshEngineStatus
 
   releaseTtsFailPoll();
   await waitForCondition(() => !hFail.ids['tm-install-tts'].disabled && hFail.ids['tm-tts-status'].textContent === '已安装');
+});
+
+test('P0-3 UI: translation settings modal surfaces encrypted, pure-Web plaintext, and locked key storage hints', async () => {
+  const cases = [
+    {
+      label: 'desktop encrypted',
+      openai: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat', hasKey: true, keyStorage: 'encrypted', encryptionAvailable: true },
+      expectHint: '系统级加密',
+      expectClearDisabled: false,
+    },
+    {
+      label: 'pure web empty key warns plaintext',
+      openai: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat', hasKey: false, keyStorage: 'none', encryptionAvailable: false },
+      expectHint: '明文写入本机 config.json',
+      expectClearDisabled: true,
+    },
+    {
+      label: 'pure web reading desktop ciphertext shows locked & allows clear',
+      openai: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat', hasKey: false, keyStorage: 'locked', encryptionAvailable: false },
+      expectHint: '桌面端系统加密保存的 Key',
+      expectClearDisabled: false,
+    },
+  ];
+
+  for (const tc of cases) {
+    const h = createModalDomHarness({
+      pdfAvailable: true,
+      ttsAvailable: true,
+      onFetch: async ({ pathname }) => {
+        if (pathname === '/api/translate/status') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              config: {
+                service: 'openai',
+                sourceLang: 'auto',
+                targetLang: 'zh-CN',
+                openai: tc.openai,
+                tts: { voiceEn: 'en-US-AriaNeural', voiceZh: 'zh-CN-XiaoxiaoNeural', rate: 0 },
+                dataDir: 'C:\\Users\\test\\AppData\\Local\\folioprism',
+              },
+              engine: { available: true, path: 'pdf2zh.exe', tts: { available: true, path: 'edge-tts.exe' } },
+            }),
+          };
+        }
+        return null;
+      },
+    });
+    await h.sandbox.__reader.openTranslateSettings(false);
+    assert.ok(
+      h.ids['tm-key-state'].textContent.includes(tc.expectHint),
+      `[${tc.label}] expected #tm-key-state to include ${JSON.stringify(tc.expectHint)}, got ${JSON.stringify(h.ids['tm-key-state'].textContent)}`
+    );
+    assert.equal(h.ids['tm-key-clear'].disabled, tc.expectClearDisabled, `[${tc.label}] #tm-key-clear disabled mismatch`);
+  }
 });

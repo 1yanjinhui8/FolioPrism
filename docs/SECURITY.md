@@ -20,13 +20,15 @@ FolioPrism 在本机跑一个 HTTP 服务来给界面提供内容。它面对的
 | 跨站请求 | `isCrossSiteRequest()` 拒绝跨站 `Origin` 与 `Sec-Fetch-Site` |
 | 路径遍历 | `safeJoin()` 目录前缀校验；`/api/asset` 先 `realpath` 再卡扩展名白名单 |
 | 任意文件当 HTML 执行 | `/api/raw` 对非白名单类型强制 `Content-Disposition: attachment` 并加 sandbox CSP |
-| 渲染进程提权 | `contextIsolation: true`、`nodeIntegration: false`，preload 只暴露必要方法 |
-| Markdown 里的原始 HTML | DOMPurify 消毒后再进 DOM，文档侧 `style` 属性统一剥离 |
+| 渲染进程提权 | `contextIsolation: true`、`nodeIntegration: false`、`sandbox: true`，preload 仅使用 `contextBridge` / `ipcRenderer` / `webUtils`（无 Node API 依赖） |
+| API 密钥落盘 | 桌面端在 `app.whenReady()` 后通过 Electron `safeStorage` 加密存储 OpenAI `apiKey`（自动迁移旧明文配置）；纯浏览器 `npm run web` 模式降级明文存储并在设置页显式提示 |
+| Markdown 里的原始 HTML | 优先使用 DOMPurify 消毒后再进 DOM，文档侧 `style` 属性统一剥离；DOMPurify 不可用时退回加固版白名单 `basicSanitize()` |
 | 外链在应用窗口打开 | `setWindowOpenHandler` / `will-navigate` 一律交给系统浏览器 |
 
-## 已知缺口
+## 已知边界
 
-- 主进程 `webPreferences` 尚未设置 `sandbox: true`。补上这一行即可让渲染进程运行在 Chromium 沙箱内，建议尽快加上。
+- 纯浏览器模式（`npm run web`）脱离 Electron 主进程运行，无法调用系统级 `safeStorage`，若在该模式下保存 OpenAI `apiKey` 将以明文写入本机 `config.json`（设置面板会显式提示）。
+- Linux 无系统密钥环环境（`safeStorage.getSelectedStorageBackend() === 'basic_text'`）下不视为真实加密后端，同样按明文降级并提示。
 
 ## 报告问题
 

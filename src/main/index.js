@@ -13,7 +13,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const cp = require('node:child_process');
 const electron = process.versions.electron ? require('electron') : null;
-const { app, BrowserWindow, Menu, dialog, ipcMain, shell } =
+const { app, BrowserWindow, Menu, dialog, ipcMain, shell, safeStorage } =
   typeof electron === 'object' && electron ? electron : {};
 
 const server = require('../server');
@@ -299,6 +299,7 @@ function createWindow() {
       preload: path.join(__dirname, '..', 'preload', 'index.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
       spellcheck: false,
     },
   });
@@ -363,6 +364,48 @@ function createWindow() {
 /* 启动                                                                */
 /* ------------------------------------------------------------------ */
 
+/**
+ * 封装 Electron safeStorage 为与主进程解耦的密钥存储适配器。
+ *
+ * 必须在 app.whenReady() 之后调用；Linux 无系统密钥环回退到 basic_text 时
+ * 不视为真实加密后端（其底层为硬编码口令），自动降级。
+ */
+function createElectronSecretStore(storageApi, platform) {
+  const api = storageApi !== undefined ? storageApi : safeStorage;
+  const plat = platform || process.platform;
+  if (!api || typeof api.isEncryptionAvailable !== 'function') return null;
+
+  const getBackend = () => {
+    try {
+      if (typeof api.getSelectedStorageBackend === 'function') {
+        return String(api.getSelectedStorageBackend() || '');
+      }
+    } catch (_) {
+      /* ignore */
+    }
+    if (plat === 'win32') return 'dpapi';
+    if (plat === 'darwin') return 'keychain';
+    return '';
+  };
+
+  const isAvailable = () => {
+    try {
+      if (!api.isEncryptionAvailable()) return false;
+      if (getBackend() === 'basic_text') return false;
+      return true;
+    } catch (_) {
+      return false;
+    }
+  };
+
+  return {
+    isAvailable,
+    backend: getBackend,
+    encrypt: (plain) => api.encryptString(String(plain)).toString('base64'),
+    decrypt: (b64) => api.decryptString(Buffer.from(String(b64), 'base64')),
+  };
+}
+
 async function bootstrap() {
   migrateUserData();
   Menu.setApplicationMenu(buildMenu());
@@ -370,7 +413,11 @@ async function bootstrap() {
 
   let port;
   try {
-    port = await server.start({ port: START_PORT, openBrowser: false });
+    port = await server.start({
+      port: START_PORT,
+      openBrowser: false,
+      secretStore: createElectronSecretStore(),
+    });
   } catch (e) {
     dialog.showErrorBox(APP_TITLE, '本地服务启动失败：\n' + ((e && e.message) || e));
     app.quit();
@@ -449,4 +496,5 @@ if (app && typeof app.setName === 'function') {
 module.exports = {
   extractFileArg,
   readSystemTextScale,
+  createElectronSecretStore,
 };

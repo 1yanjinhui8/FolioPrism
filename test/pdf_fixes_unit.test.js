@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const cp = require('node:child_process');
 const vm = require('node:vm');
+const { loadRendererIntoSandbox } = require('./helpers/load_renderer');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const translator = require('../src/translator');
@@ -392,7 +393,7 @@ function createPdfDomHarness(opts) {
   sandbox.DOMPurify = { sanitize: (html) => html };
 
   vm.runInNewContext(formatsCode, sandbox, { filename: 'src/shared/formats.js' });
-  vm.runInNewContext(appCode, sandbox, { filename: 'src/renderer/app.js' });
+  loadRendererIntoSandbox(sandbox);
 
   return { sandbox, body, content: fixedIds.content, cssVars, postCalls, getCalls };
 }
@@ -1004,7 +1005,7 @@ function createPdfFlowHarness(opts) {
     const layoutCode = fs.readFileSync(path.join(ROOT_DIR, 'src', 'shared', 'pdf_layout.js'), 'utf8');
     vm.runInNewContext(layoutCode, sandbox, { filename: 'src/shared/pdf_layout.js' });
   }
-  vm.runInNewContext(appCode, sandbox, { filename: 'src/renderer/app.js' });
+  loadRendererIntoSandbox(sandbox);
   return { sandbox, content: fixedIds.content, btnBilingual: fixedIds['btn-bilingual'], translateCalls, pdfPagesCalls, pdfTextCalls, audioInstances };
 }
 
@@ -2012,9 +2013,9 @@ test('R1-C3a: loadPdfJs resets cached promise on transient import failure or emp
     const vm = require('node:vm');
 
     const rootDir = ${JSON.stringify(ROOT_DIR)};
+    const { loadRendererIntoSandbox } = require(path.join(rootDir, 'test', 'helpers', 'load_renderer'));
     const formatsCode = fs.readFileSync(path.join(rootDir, 'src', 'shared', 'formats.js'), 'utf8');
     const layoutCode = fs.readFileSync(path.join(rootDir, 'src', 'shared', 'pdf_layout.js'), 'utf8');
-    const appCode = fs.readFileSync(path.join(rootDir, 'src', 'renderer', 'app.js'), 'utf8');
 
     class MockEl {
       constructor(tag, id) {
@@ -2169,8 +2170,7 @@ test('R1-C3a: loadPdfJs resets cached promise on transient import failure or emp
 
     let importAttempts = 0;
     const workerCfg = { workerSrc: '' };
-    vm.runInContext(appCode, ctx, {
-      filename: 'src/renderer/app.js',
+    loadRendererIntoSandbox(ctx, {
       importModuleDynamically: async (spec) => {
         assert.equal(spec, '/vendor/pdf.min.mjs');
         importAttempts++;

@@ -6,6 +6,10 @@ dist/
 runtime.log
 *.log
 
+# Python 字节码缓存
+__pycache__/
+*.pyc
+
 # 由 npm run setup 从 node_modules 复制生成
 src/renderer/vendor/
 
